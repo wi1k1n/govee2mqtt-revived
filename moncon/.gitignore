@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+probe-*.json
+sniff-*.jsonl
+tap-to-run-*.json
+regs-*.json
+ble-*.json
+ble-*.jsonl
