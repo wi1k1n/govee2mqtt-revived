@@ -10,13 +10,18 @@ Unconfirmed hardware observations from a contributor are in
 
 | Remote | Repository | Role |
 |---|---|---|
-| `origin` | `fleshinachair/govee2mqtt-revived` | This fork |
-| `upstream` | `wez/govee2mqtt` | Original project |
-| `extended` | `florianhorner/govee2mqtt-extended` | Sibling fork we cherry-pick from |
+| `origin` | `wi1k1n/govee2mqtt-revived` | This fork; push here |
+| `upstream` | `fleshinachair/govee2mqtt-revived` | The revived fork this one is forked from |
+| `wez` | `wez/govee2mqtt` | Original project |
 
-The tree is upstream `6f5a844`, plus 32 commits picked from `extended`, plus
-open upstream pull requests and fixes made here. See `next_step.md` for release
-status.
+`main` tracks `upstream/main`; work of this fork goes on feature branches
+(for example `feat/moncon`). The fleshinachair tree is `wez` `6f5a844`, plus 32
+commits picked from `florianhorner/govee2mqtt-extended` (a sibling fork, not a
+configured remote), plus open `wez` pull requests and fixes made there. See
+`next_step.md` for release status.
+
+Note that the `upstream` remote is fleshinachair, not wez. Fetch from both:
+fleshinachair for this fork's base, `wez` for the original project.
 
 ## Engineering rules
 
@@ -55,13 +60,14 @@ and stop. Do not commit unverified Rust.
 
 - One logical change per commit. Keep refactors and formatting separate from
   behaviour changes.
-- Reference the upstream PR or issue in full form: `wez/govee2mqtt#739`. A bare
-  `#739` links to the wrong thing in this fork.
+- Reference PRs and issues in full form: `wez/govee2mqtt#739` or
+  `fleshinachair/govee2mqtt-revived#12`. A bare `#739` links to the wrong thing
+  in this fork.
 - For code taken from elsewhere, keep the original author
   (`git cherry-pick`, or `git commit --author=...`) and record the source
   (`Cherry-picked-from: florianhorner/govee2mqtt-extended@<sha>`).
-- Pushing a commit that mentions `wez/govee2mqtt#N` adds a visible backlink on
-  that upstream item.
+- Pushing a commit that mentions `wez/govee2mqtt#N` or
+  `fleshinachair/govee2mqtt-revived#N` adds a visible backlink on that item.
 
 ### Also
 
@@ -71,7 +77,7 @@ and stop. Do not commit unverified Rust.
 - A new setting must be wired through every layer: clap arg or env var in Rust,
   `addon/config.yaml` schema, `addon/run.sh`, `addon/translations/en.yaml`,
   `docs/CONFIG.md`.
-- Keep `LICENSE.md` and upstream attribution intact.
+- Keep `LICENSE.md` and the attribution to wez and fleshinachair intact.
 
 ## Build and test
 
@@ -153,7 +159,7 @@ loop, then the Home Assistant MQTT integration, then the HTTP server. Each API
 is optional. If Govee cannot be reached (no connection, timeout or 5xx), the
 last device list fetched in the past week is used, and AWS IoT starts once a
 login succeeds. Otherwise, such as a wrong password or a 2FA prompt, a failed
-first discovery exits the process (upstream #76). Cloud discovery repeats every 600 s.
+first discovery exits the process (`wez/govee2mqtt#76`). Cloud discovery repeats every 600 s.
 
 ### Source map
 
@@ -326,7 +332,10 @@ beyond the local network.
 | `build.yml` | After tests: cross-compiles and publishes images; builds the add-on on tags |
 | `no-response.yml` | Closes issues awaiting a reply |
 
-Image names under `ghcr.io/fleshinachair/`:
+Image names under `ghcr.io/fleshinachair/`, hardcoded in `build.yml`,
+`addon/config.yaml`, `addon/Dockerfile` and `repository.yaml`. Releases come
+from fleshinachair; CI in this fork cannot push there, so publishing from here
+would mean changing all of those to `wi1k1n`.
 
 - `govee2mqtt-revived:latest`, `:main`, `:standalone-<tag>`: standalone
 - `govee2mqtt-revived:<tag>`: multi-arch add-on, which Supervisor pulls
