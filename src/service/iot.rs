@@ -669,7 +669,7 @@ fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
                     device.set_h2800_button_indicator(ind.on);
                 }
                 GoveeBlePacket::NotifyH2800RadarConfig(cfg) => {
-                    device.set_h2800_radar_config(cfg.0);
+                    device.set_h2800_radar_config_from_iot(cfg.0);
                 }
                 GoveeBlePacket::NotifyKettleBaseStatus(status) => {
                     device.set_kettle_base_status(status);
@@ -1378,6 +1378,7 @@ mod h2800_test {
                 days_mask: 0xff,
                 distance_code: crate::ble::H2800RadarConfig::DISTANCE_80CM,
                 delay_seconds: 30,
+                ..crate::ble::H2800RadarConfig::default()
             })
         );
 

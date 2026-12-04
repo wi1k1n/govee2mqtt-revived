@@ -846,6 +846,9 @@ impl State {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} {instance} to {on}");
                 client.set_toggle_state(info, instance, on).await?;
+                self.device_mut(&device.sku, &device.id)
+                    .await
+                    .clear_h2800_zone_toggle(instance);
                 return Ok(());
             }
         }
@@ -896,6 +899,9 @@ impl State {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} gradientToggle to {on}");
                 client.set_toggle_state(info, "gradientToggle", on).await?;
+                self.device_mut(&device.sku, &device.id)
+                    .await
+                    .clear_gradient_state();
                 return Ok(());
             }
         }
@@ -1078,6 +1084,51 @@ impl State {
         Ok(())
     }
 
+    async fn wait_for_h2800_radar_readback(
+        &self,
+        device_id: &str,
+        before_seq: u64,
+        timeout: Duration,
+    ) -> Option<crate::ble::H2800RadarConfig> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(d) = self.device_by_id(device_id).await {
+                if d.h2800_radar_config_read_seq != before_seq {
+                    return d.h2800_radar_config;
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Ask AWS IoT for a fresh `aa 47 01` readback and wait briefly for it
+    /// to arrive, narrowing the window where an out-of-band Govee app
+    /// schedule edit could be overwritten by a Home Assistant write.
+    async fn refresh_h2800_radar_config_via_iot(
+        self: &Arc<Self>,
+        device: &Device,
+        timeout: Duration,
+    ) -> Option<crate::ble::H2800RadarConfig> {
+        let (iot, entry) = self.iot_device(device).await?;
+        let before_seq = self
+            .device_by_id(&device.id)
+            .await
+            .map(|d| d.h2800_radar_config_read_seq)
+            .unwrap_or(device.h2800_radar_config_read_seq);
+        if let Err(err) = iot
+            .send_real(entry, crate::ble::query_h2800_radar_config().base64())
+            .await
+        {
+            log::debug!("Failed to query fresh H2800 radar config for {device}: {err:#}");
+            return None;
+        }
+        self.wait_for_h2800_radar_readback(&device.id, before_seq, timeout)
+            .await
+    }
+
     async fn device_update_h2800_radar_config<F: FnOnce(&mut crate::ble::H2800RadarConfig)>(
         self: &Arc<Self>,
         device: &Device,
@@ -1091,37 +1142,48 @@ impl State {
             .and_then(|d| d.h2800_radar_config)
             .or(device.h2800_radar_config);
 
-        let mut cfg = match existing {
-            Some(cfg) => cfg,
+        let iot_configured = device
+            .undoc_device_info
+            .as_ref()
+            .is_some_and(|info| info.entry.device_topic().is_ok());
+
+        // When AWS IoT is connected, request a fresh `aa 47 01` readback first
+        // so recent Govee app schedule changes (or an unread startup config)
+        // are picked up before we send the full struct.
+        let fresh = if iot_configured {
+            self.refresh_h2800_radar_config_via_iot(device, Duration::from_secs(2))
+                .await
+        } else {
+            None
+        };
+
+        let mut cfg = match fresh.or(existing) {
+            Some(cfg) => {
+                if fresh.is_none() && self.iot_device(device).await.is_some() {
+                    log::debug!(
+                        "Fresh H2800 radar readback timed out for {device}; using cached config"
+                    );
+                }
+                cfg
+            }
             None => {
-                // When AWS IoT is configured for this device, refuse to write a
-                // fabricated default schedule before `aa 47 01` has been read
-                // back, otherwise the first HA edit would overwrite the user's
-                // Govee app schedule. Trigger an immediate readback if IoT is
-                // currently connected.
-                if let Some(iot) = self.get_iot_client().await {
-                    if let Some(info) = &device.undoc_device_info {
-                        if iot.is_device_compatible(&info.entry) {
-                            if iot.is_connected() {
-                                let _ = iot
-                                    .send_real(
-                                        &info.entry,
-                                        crate::ble::query_h2800_radar_config().base64(),
-                                    )
-                                    .await;
-                                anyhow::bail!(
-                                    "H2800 motion settings have not been read from {device} yet; \
-                                     requested current settings over IoT — retry shortly to avoid \
-                                     overwriting your schedule"
-                                );
-                            }
-                            anyhow::bail!(
-                                "H2800 motion settings have not been read from {device} yet and \
-                                 AWS IoT is not connected; refusing to overwrite your schedule \
-                                 with defaults"
-                            );
-                        }
+                // When the device belongs to a Govee account with an IoT topic
+                // (including offline startups that loaded the cached device
+                // list before `start_iot_client` ran), refuse to write a
+                // fabricated default schedule before `aa 47 01` has been read.
+                if iot_configured {
+                    if self.iot_device(device).await.is_some() {
+                        anyhow::bail!(
+                            "H2800 motion settings have not been read from {device} yet; \
+                             requested current settings over IoT — retry shortly to avoid \
+                             overwriting your schedule"
+                        );
                     }
+                    anyhow::bail!(
+                        "H2800 motion settings have not been read from {device} yet and \
+                         AWS IoT is not connected; refusing to overwrite your schedule \
+                         with defaults"
+                    );
                 }
                 // Without AWS IoT there is no readback path. Only the Motion
                 // Mode switch explicitly states `enabled`; distance and timeout
@@ -2717,6 +2779,7 @@ mod tests {
             days_mask: 0x9f,
             distance_code: crate::ble::H2800RadarConfig::DISTANCE_80CM,
             delay_seconds: 120,
+            ..crate::ble::H2800RadarConfig::default()
         };
         {
             let mut d = state.device_mut("H2800", H2800_ID).await;
@@ -3094,6 +3157,11 @@ mod tests {
         {
             let mut d = state.device_mut("H2800", H2800_PLAT_ID).await;
             d.set_undoc_device_info(test_undoc_entry("H2800", H2800_PLAT_ID), None);
+            // Seed stale LAN/IoT cached values to verify Platform fallback
+            // clears the toggled entries rather than leaving stale overrides.
+            d.set_h2800_zone_toggle("deskLightToggle", true);
+            d.set_h2800_zone_toggle("ambientLightToggle", true);
+            d.set_gradient_state(false);
             d.http_device_info = Some(crate::platform_api::HttpDeviceInfo {
                 sku: "H2800".to_string(),
                 device: H2800_PLAT_ID.to_string(),
@@ -3118,11 +3186,16 @@ mod tests {
         let h2800_after = state.device_by_id(H2800_PLAT_ID).await.unwrap();
         assert_eq!(
             h2800_after.h2800_zone_state.desk, None,
-            "Platform fallback must not cache h2800_zone_state"
+            "Platform fallback must clear stale h2800_zone_state for the toggled zone"
+        );
+        assert_eq!(
+            h2800_after.h2800_zone_state.ambient,
+            Some(true),
+            "Platform fallback must leave unrelated zone caches untouched"
         );
         assert_eq!(
             h2800_after.gradient_state, None,
-            "Platform fallback must not cache gradient_state"
+            "Platform fallback must clear stale gradient_state"
         );
         assert_eq!(
             captured.lock().await.len(),
@@ -3411,5 +3484,118 @@ mod tests {
             captured.lock().await.is_empty(),
             "H1270 must not hit the Platform no-op toggle endpoint when IoT is disconnected"
         );
+    }
+
+    /// When Govee is unreachable at startup, `serve.rs` populates
+    /// `undoc_device_info` from cache without starting an IoT client. Toggling
+    /// Motion Mode in that state must still refuse to write `default_schedule()`
+    /// so an app-configured schedule is not overwritten.
+    #[tokio::test]
+    async fn h2800_offline_startup_with_cached_undoc_info_refuses_motion_mode_without_iot_client() {
+        const H2800_ID: &str = "H2:80:00:OF:FL:ST:00:01";
+        let sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind ephemeral loopback UDP socket");
+        crate::lan_api::set_test_cmd_port(H2800_ID, sock.local_addr().unwrap().port());
+
+        let state: StateHandle = Arc::new(State::new());
+        {
+            let mut d = state.device_mut("H2800", H2800_ID).await;
+            d.set_lan_device(crate::lan_api::LanDevice {
+                ip: "127.0.0.1".parse().unwrap(),
+                device: H2800_ID.to_string(),
+                sku: "H2800".to_string(),
+                ble_version_hard: String::new(),
+                ble_version_soft: String::new(),
+                wifi_version_hard: String::new(),
+                wifi_version_soft: String::new(),
+            });
+            d.set_undoc_device_info(test_undoc_entry("H2800", H2800_ID), None);
+        }
+        let device = state.device_by_id(H2800_ID).await.unwrap();
+        assert!(state.get_iot_client().await.is_none());
+
+        let err = state
+            .device_set_h2800_motion_mode(&device, true)
+            .await
+            .expect_err("offline startup with cached undoc_device_info must refuse default write");
+        assert!(
+            err.to_string().contains("AWS IoT is not connected"),
+            "unexpected error: {err:#}"
+        );
+
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), sock.recv(&mut buf))
+                .await
+                .is_err(),
+            "rejected offline-startup Motion Mode must emit zero LAN UDP packets"
+        );
+    }
+
+    /// Verifies that the inline radar readback waiter distinguishes genuine
+    /// IoT `aa 47 01` readbacks (which advance `h2800_radar_config_read_seq`)
+    /// from local optimistic writes and returns the newly arrived schedule.
+    #[tokio::test]
+    async fn h2800_radar_readback_waiter_adopts_fresh_iot_config_and_ignores_local_writes() {
+        const H2800_ID: &str = "H2:80:00:FR:ES:H0:00:01";
+        let state: StateHandle = Arc::new(State::new());
+        let stale = crate::ble::H2800RadarConfig {
+            enabled: true,
+            start_hour: 8,
+            start_minute: 0,
+            duration_hours: 10,
+            duration_minutes: 0,
+            days_mask: 0x9f,
+            distance_code: crate::ble::H2800RadarConfig::DISTANCE_80CM,
+            delay_seconds: 60,
+            ..crate::ble::H2800RadarConfig::default()
+        };
+        let fresh_from_app = crate::ble::H2800RadarConfig {
+            reserved_head: [0, 0, 0, 1, 0],
+            reserved_mid: 5,
+            start_hour: 9,
+            duration_hours: 12,
+            ..stale
+        };
+        {
+            let mut d = state.device_mut("H2800", H2800_ID).await;
+            d.set_h2800_radar_config(stale);
+        }
+        let before_seq = state
+            .device_by_id(H2800_ID)
+            .await
+            .unwrap()
+            .h2800_radar_config_read_seq;
+        assert_eq!(before_seq, 0);
+
+        // Local optimistic write does not advance read_seq, so waiter times out.
+        {
+            let mut d = state.device_mut("H2800", H2800_ID).await;
+            d.set_h2800_radar_config(crate::ble::H2800RadarConfig {
+                delay_seconds: 90,
+                ..stale
+            });
+        }
+        assert_eq!(
+            state
+                .wait_for_h2800_radar_readback(H2800_ID, before_seq, Duration::from_millis(60))
+                .await,
+            None
+        );
+
+        // Concurrent IoT `aa 47 01` readback advances read_seq and wakes waiter.
+        let state_bg = Arc::clone(&state);
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(30)).await;
+            state_bg
+                .device_mut("H2800", H2800_ID)
+                .await
+                .set_h2800_radar_config_from_iot(fresh_from_app);
+        });
+        let readback = state
+            .wait_for_h2800_radar_readback(H2800_ID, before_seq, Duration::from_secs(1))
+            .await;
+        assert_eq!(readback, Some(fresh_from_app));
     }
 }

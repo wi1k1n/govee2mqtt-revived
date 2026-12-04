@@ -1266,14 +1266,15 @@ pub struct NotifyH2800ButtonIndicator {
 ///
 /// Layout (hardware-verified on H2800 FW BLE 1.00.21 / Wi-Fi 1.01.14):
 /// - byte 2: `0x01` sub-page (`0x00` always reads back zeros)
-/// - bytes 3..=7: `0x00`
+/// - bytes 3..=7: opaque header bytes preserved verbatim (e.g. `[0, 0, 0, 0, 0]` or `[0, 0, 0, 1, 0]`)
 /// - byte 8: `enabled` (`0` = off, `1` = on)
 /// - bytes 9..=10: `start_hour` (`0..=23`), `start_minute` (`0..=59`)
 /// - bytes 11..=12: `duration_hours`, `duration_minutes` (`end - start`, not end clock time)
-/// - byte 13: weekday repeat bitmask `0x80 | (Mon<<0 .. Sun<<6)` (`0xff` = all days)
-/// - byte 14: `0x00`
+/// - byte 13: weekday repeat bitmask (`0x00` or `0x80 | (Mon<<0 .. Sun<<6)`)
+/// - byte 14: opaque byte preserved verbatim (observed as `0x00` or `0x05`)
 /// - byte 15: `distance_code` (`2` = 80cm, `3` = 1.5m)
 /// - bytes 16..=17: `delay_seconds` (u16 LE; firmware accepts `30..=900` s)
+/// - byte 18: opaque trailing byte preserved verbatim
 ///
 /// Note on presence sensing: hardware probing confirmed no raw occupied or
 /// countdown MCU register exists. For dark local-LAN presence sensing, keeping
@@ -1285,14 +1286,17 @@ pub struct NotifyH2800ButtonIndicator {
 /// via an ESPHome Bluetooth Proxy or HA Passive BLE monitor.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct H2800RadarConfig {
+    pub reserved_head: [u8; 5],
     pub enabled: bool,
     pub start_hour: u8,
     pub start_minute: u8,
     pub duration_hours: u8,
     pub duration_minutes: u8,
     pub days_mask: u8,
+    pub reserved_mid: u8,
     pub distance_code: u8,
     pub delay_seconds: u16,
+    pub reserved_tail: u8,
 }
 
 impl H2800RadarConfig {
@@ -1305,67 +1309,76 @@ impl H2800RadarConfig {
     /// mode before any `aa 47 01` readback has arrived from AWS IoT.
     pub fn default_schedule() -> Self {
         Self {
+            reserved_head: [0; 5],
             enabled: false,
             start_hour: 0,
             start_minute: 0,
             duration_hours: 23,
             duration_minutes: 59,
             days_mask: 0xff,
+            reserved_mid: 0,
             distance_code: Self::DISTANCE_80CM,
             delay_seconds: 60,
+            reserved_tail: 0,
         }
     }
 
     fn encode_frame(&self, head: u8) -> Vec<u8> {
+        let [r3, r4, r5, r6, r7] = self.reserved_head;
         let [dlo, dhi] = self.delay_seconds.to_le_bytes();
         finish(vec![
             head,
             0x47,
             0x01,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
+            r3,
+            r4,
+            r5,
+            r6,
+            r7,
             btoi(self.enabled),
             self.start_hour,
             self.start_minute,
             self.duration_hours,
             self.duration_minutes,
             self.days_mask,
-            0x00,
+            self.reserved_mid,
             self.distance_code,
             dlo,
             dhi,
+            self.reserved_tail,
         ])
     }
 
     fn decode_frame(data: &[u8], expected_head: u8) -> anyhow::Result<Self> {
-        let Some(body) = data.get(..19) else {
-            anyhow::bail!("EOF");
+        let Ok(
+            &[head, 0x47, 0x01, r3, r4, r5, r6, r7, enabled @ (0 | 1), start_hour, start_minute, duration_hours, duration_minutes, days_mask, reserved_mid, distance_code, dlo, dhi, reserved_tail, _xor],
+        ) = <&[u8; 20]>::try_from(data)
+        else {
+            anyhow::bail!("unexpected layout for H2800 radar config frame");
         };
         anyhow::ensure!(
-            body[0] == expected_head
-                && body[1] == 0x47
-                && body[2] == 0x01
-                && body[3] == 0x00
-                && body[4] == 0x00
-                && body[5] == 0x00
-                && body[6] == 0x00
-                && body[7] == 0x00
-                && body[14] == 0x00
-                && body[18] == 0x00,
-            "unexpected layout for H2800 radar config frame"
+            head == expected_head,
+            "unexpected head byte for H2800 radar config frame"
+        );
+        anyhow::ensure!(
+            start_hour <= 23
+                && start_minute <= 59
+                && duration_hours <= 24
+                && duration_minutes <= 59,
+            "out-of-range schedule time in H2800 radar config frame"
         );
         Ok(Self {
-            enabled: itob(&body[8]),
-            start_hour: body[9],
-            start_minute: body[10],
-            duration_hours: body[11],
-            duration_minutes: body[12],
-            days_mask: body[13],
-            distance_code: body[15],
-            delay_seconds: u16::from_le_bytes([body[16], body[17]]),
+            reserved_head: [r3, r4, r5, r6, r7],
+            enabled: enabled == 1,
+            start_hour,
+            start_minute,
+            duration_hours,
+            duration_minutes,
+            days_mask,
+            reserved_mid,
+            distance_code,
+            delay_seconds: u16::from_le_bytes([dlo, dhi]),
+            reserved_tail,
         })
     }
 }
@@ -2761,6 +2774,7 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             days_mask: 0xff,
             distance_code: H2800RadarConfig::DISTANCE_80CM,
             delay_seconds: 30,
+            ..H2800RadarConfig::default()
         };
         assert_eq!(
             decode_base64("H2800", "qkcBAAAAAAABAAAXO/8AAh4AACI="),
@@ -2776,6 +2790,43 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             GoveeBlePacket::NotifyH2800RadarConfig(NotifyH2800RadarConfig(expected_off))
         );
 
+        // Live hardware frame from another H2800 unit with non-zero opaque bytes
+        // (byte 6 = 0x01, byte 14 = 0x05) and days_mask = 0x00 must decode and
+        // preserve all opaque bytes unchanged across mutations.
+        let unit2_bytes = vec![
+            0xaa, 0x47, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x17, 0x3b, 0x00,
+            0x05, 0x02, 0x78, 0x00, 0x00, 0xbf,
+        ];
+        let unit2_expected = H2800RadarConfig {
+            reserved_head: [0x00, 0x00, 0x00, 0x01, 0x00],
+            enabled: true,
+            start_hour: 0,
+            start_minute: 0,
+            duration_hours: 23,
+            duration_minutes: 59,
+            days_mask: 0x00,
+            reserved_mid: 0x05,
+            distance_code: H2800RadarConfig::DISTANCE_80CM,
+            delay_seconds: 120,
+            reserved_tail: 0x00,
+        };
+        assert_eq!(
+            Base64HexBytes(HexBytes(unit2_bytes)).decode_for_sku("H2800"),
+            GoveeBlePacket::NotifyH2800RadarConfig(NotifyH2800RadarConfig(unit2_expected))
+        );
+        let unit2_mutated = H2800RadarConfig {
+            distance_code: H2800RadarConfig::DISTANCE_150CM,
+            ..unit2_expected
+        };
+        let unit2_write =
+            Base64HexBytes::encode_for_sku("H2800", &SetH2800RadarConfig(unit2_mutated)).unwrap();
+        assert_eq!(unit2_write.0 .0[3..8], [0x00, 0x00, 0x00, 0x01, 0x00]);
+        assert_eq!(unit2_write.0 .0[13..16], [0x00, 0x05, 0x03]);
+        assert_eq!(
+            unit2_write.decode_for_sku("H2800"),
+            GoveeBlePacket::SetH2800RadarConfig(SetH2800RadarConfig(unit2_mutated))
+        );
+
         // Encode 900s (0x0384 -> LE 0x84, 0x03) and 1.5m (code 3), then round-trip
         let custom = H2800RadarConfig {
             enabled: true,
@@ -2786,6 +2837,7 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             days_mask: 0x9f,
             distance_code: H2800RadarConfig::DISTANCE_150CM,
             delay_seconds: 900,
+            ..H2800RadarConfig::default()
         };
         let encoded =
             Base64HexBytes::encode_for_sku("H2800", &SetH2800RadarConfig(custom)).unwrap();
@@ -2796,13 +2848,24 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             GoveeBlePacket::SetH2800RadarConfig(SetH2800RadarConfig(custom))
         );
 
-        // Sub-page 0 (`aa 47 00`) and echoed ACK (`33 47 00`) must remain Generic
+        // Sub-page 0 (`aa 47 00`), echoed ACK (`33 47 00`), invalid enabled flag,
+        // and out-of-range schedule hours must remain Generic.
         assert!(matches!(
             Base64HexBytes::with_bytes(vec![0xaa, 0x47, 0x00]).decode_for_sku("H2800"),
             GoveeBlePacket::Generic(_)
         ));
         assert!(matches!(
             Base64HexBytes::with_bytes(vec![0x33, 0x47, 0x00]).decode_for_sku("H2800"),
+            GoveeBlePacket::Generic(_)
+        ));
+        assert!(matches!(
+            Base64HexBytes::with_bytes(vec![0xaa, 0x47, 0x01, 0, 0, 0, 0, 0, 2])
+                .decode_for_sku("H2800"),
+            GoveeBlePacket::Generic(_)
+        ));
+        assert!(matches!(
+            Base64HexBytes::with_bytes(vec![0xaa, 0x47, 0x01, 0, 0, 0, 0, 0, 1, 25])
+                .decode_for_sku("H2800"),
             GoveeBlePacket::Generic(_)
         ));
     }
