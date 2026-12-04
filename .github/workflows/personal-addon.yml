@@ -1,0 +1,95 @@
+name: Personal HA Add-on (wi1k1n)
+
+on:
+  push:
+    branches:
+      - ha-addon
+  workflow_dispatch:
+
+jobs:
+  build-addon:
+    if: github.repository_owner == 'wi1k1n'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Read add-on version and image name
+        id: meta
+        run: |
+          VERSION=$(sed -n 's/^version: *"\(.*\)"/\1/p' addon/config.yaml)
+          if [ -z "$VERSION" ]; then
+            echo "Failed to read version from addon/config.yaml" >&2
+            exit 1
+          fi
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER}/govee2mqtt-revived"
+          echo "$VERSION" > .tag
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "Building $IMAGE:$VERSION"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux/amd64-personal-addon
+
+      - name: Install cross from Cargo
+        uses: baptiste0928/cargo-install@v3
+        with:
+          crate: "cross"
+
+      - name: Build linux/amd64 executable
+        run: ./scripts/build-cross.sh linux/amd64
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push standalone image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:standalone-${{ steps.meta.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Build and push Home Assistant add-on image
+        uses: docker/build-push-action@v7
+        with:
+          context: addon
+          file: addon/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
+            ${{ steps.meta.outputs.image }}:ha-addon-latest
+          build-args: |
+            BUILD_FROM=ghcr.io/home-assistant/amd64-base-debian:bookworm
+            GOVEE_IMAGE=${{ steps.meta.outputs.image }}:standalone-${{ steps.meta.outputs.version }}
+          labels: |
+            io.hass.type=addon
+            io.hass.arch=amd64
+            io.hass.name=Govee to MQTT (Revived-wi1k1n)
+            io.hass.description=Control Govee devices from Home Assistant via MQTT (wi1k1n fork)
+            io.hass.version=${{ steps.meta.outputs.version }}
+            io.hass.url=https://github.com/${{ github.repository }}
+            org.opencontainers.image.title=Govee to MQTT (Revived-wi1k1n)
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
