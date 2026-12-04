@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - ha-addon
+    paths-ignore:
+      - "docs/**"
   workflow_dispatch:
 
 jobs:
