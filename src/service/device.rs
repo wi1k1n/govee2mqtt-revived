@@ -142,6 +142,8 @@ pub struct Device {
     pub h2800_button_indicator: Option<bool>,
     /// Last reported or written H2800 Motion Mode / mmWave radar config (`aa 47 01` / `33 47 01`)
     pub h2800_radar_config: Option<H2800RadarConfig>,
+    /// Monotonic counter incremented on every `aa 47 01` IoT readback (not on local writes)
+    pub h2800_radar_config_read_seq: u64,
     pub target_humidity_percent: Option<u8>,
     pub humidifier_work_mode: Option<u8>,
     pub humidifier_param_by_mode: HashMap<u8, u8>,
@@ -478,8 +480,21 @@ impl Device {
         }
     }
 
+    pub fn clear_h2800_zone_toggle(&mut self, instance: &str) {
+        match instance {
+            "ambientLightToggle" => self.h2800_zone_state.ambient = None,
+            "wallWashingLightToggle" => self.h2800_zone_state.wall_wash = None,
+            "deskLightToggle" => self.h2800_zone_state.desk = None,
+            _ => {}
+        }
+    }
+
     pub fn set_gradient_state(&mut self, on: bool) {
         self.gradient_state.replace(on);
+    }
+
+    pub fn clear_gradient_state(&mut self) {
+        self.gradient_state = None;
     }
 
     pub fn set_h2800_power_memory(&mut self, mode: u8) {
@@ -496,6 +511,11 @@ impl Device {
 
     pub fn set_h2800_radar_config(&mut self, cfg: H2800RadarConfig) {
         self.h2800_radar_config.replace(cfg);
+    }
+
+    pub fn set_h2800_radar_config_from_iot(&mut self, cfg: H2800RadarConfig) {
+        self.h2800_radar_config.replace(cfg);
+        self.h2800_radar_config_read_seq = self.h2800_radar_config_read_seq.wrapping_add(1);
     }
 
     pub fn set_nightlight_state(&mut self, params: NotifyHumidifierNightlightParams) {
