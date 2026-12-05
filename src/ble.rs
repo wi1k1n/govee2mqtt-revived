@@ -1389,6 +1389,16 @@ pub struct SetH2800RadarConfig(pub H2800RadarConfig);
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NotifyH2800RadarConfig(pub H2800RadarConfig);
 
+/// Query frame for H2800 Power-Off Memory mode (`aa 41 02`).
+pub fn query_h2800_power_memory() -> Base64HexBytes {
+    Base64HexBytes::with_bytes(vec![0xaa, 0x41, 0x02])
+}
+
+/// Query frame for H2800 Ambient Brightness Preference (`aa 4b 02`).
+pub fn query_h2800_brightness_pref() -> Base64HexBytes {
+    Base64HexBytes::with_bytes(vec![0xaa, 0x4b, 0x02])
+}
+
 /// Query frame for H2800 button indicator LED state (`aa 48`).
 pub fn query_h2800_button_indicator() -> Base64HexBytes {
     Base64HexBytes::with_bytes(vec![0xaa, 0x48])
@@ -1397,6 +1407,36 @@ pub fn query_h2800_button_indicator() -> Base64HexBytes {
 /// Query frame for H2800 Motion Mode / mmWave radar config (`aa 47 01`).
 pub fn query_h2800_radar_config() -> Base64HexBytes {
     Base64HexBytes::with_bytes(vec![0xaa, 0x47, 0x01])
+}
+
+/// Returns the readback query frame (`aa ...`) to send over AWS IoT when the
+/// H2800 pushes a settings change ACK that omits the new value.
+///
+/// When settings are edited in the Govee phone app, the H2800 pushes a
+/// zero-payload ACK (`a3 5e 01 ...` for radar/motion edits, `33 48 00 ...` for
+/// button indicator, `33 41 00 ...` for power-off memory, `33 4b 00 ...` for
+/// ambient brightness preference) without an unsolicited `aa ...` status frame.
+/// Responding with the matching `aa ...` query syncs Home Assistant immediately
+/// and cannot loop because `aa ...` readbacks never emit `a3 5e` or `33 ...`.
+pub fn h2800_change_ack_readback_query(data: &[u8]) -> Option<Base64HexBytes> {
+    let Ok(frame): Result<&[u8; 20], _> = data.try_into() else {
+        return None;
+    };
+    match frame {
+        [0xa3, 0x5e, 0x01, tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
+            Some(query_h2800_radar_config())
+        }
+        [0x33, 0x48, 0x00, tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
+            Some(query_h2800_button_indicator())
+        }
+        [0x33, 0x41, 0x00, tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
+            Some(query_h2800_power_memory())
+        }
+        [0x33, 0x4b, 0x00, tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
+            Some(query_h2800_brightness_pref())
+        }
+        _ => None,
+    }
 }
 
 /// Electrical readings reported by smart plugs with energy monitoring,
@@ -1484,6 +1524,10 @@ pub enum GoveeBlePacket {
 pub struct Base64HexBytes(HexBytes);
 
 impl Base64HexBytes {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0 .0
+    }
+
     pub fn decode_for_sku(&self, sku: &str) -> GoveeBlePacket {
         MGR.decode_for_sku(sku, &self.0 .0)
     }
@@ -2868,5 +2912,43 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
                 .decode_for_sku("H2800"),
             GoveeBlePacket::Generic(_)
         ));
+
+        // Phone-app settings change ACKs map to their readback queries, while
+        // `aa ...` readback replies never trigger another query (no loop).
+        let radar_ack = [
+            0xa3, 0x5e, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfc,
+        ];
+        assert_eq!(
+            h2800_change_ack_readback_query(&radar_ack).map(|q| q.base64()),
+            Some(query_h2800_radar_config().base64())
+        );
+        assert_eq!(
+            h2800_change_ack_readback_query(
+                Base64HexBytes::with_bytes(vec![0x33, 0x48, 0x00]).as_bytes()
+            )
+            .map(|q| q.base64()),
+            Some(query_h2800_button_indicator().base64())
+        );
+        assert_eq!(
+            h2800_change_ack_readback_query(
+                Base64HexBytes::with_bytes(vec![0x33, 0x41, 0x00]).as_bytes()
+            )
+            .map(|q| q.base64()),
+            Some(query_h2800_power_memory().base64())
+        );
+        assert_eq!(
+            h2800_change_ack_readback_query(
+                Base64HexBytes::with_bytes(vec![0x33, 0x4b, 0x00]).as_bytes()
+            )
+            .map(|q| q.base64()),
+            Some(query_h2800_brightness_pref().base64())
+        );
+        // Non-zero payloads, `aa ...` readbacks, and short frames must return None.
+        assert!(h2800_change_ack_readback_query(
+            Base64HexBytes::with_bytes(vec![0x33, 0x48, 0x01]).as_bytes()
+        )
+        .is_none());
+        assert!(h2800_change_ack_readback_query(query_h2800_radar_config().as_bytes()).is_none());
+        assert!(h2800_change_ack_readback_query(&[0xa3, 0x5e, 0x01]).is_none());
     }
 }
