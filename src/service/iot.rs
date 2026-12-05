@@ -729,6 +729,26 @@ fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
     device.set_iot_device_status(state);
 }
 
+fn h2800_change_ack_readbacks(device: &Device, packet: &Packet) -> Vec<String> {
+    if !device.supports_h2800_hardware_settings() {
+        return vec![];
+    }
+    let Some(op) = &packet.op else {
+        return vec![];
+    };
+    let mut queries = Vec::new();
+    for bytes in &op.command {
+        if let Some(query) = crate::ble::h2800_change_ack_readback_query(bytes.as_bytes()) {
+            for encoded in query.base64() {
+                if !queries.contains(&encoded) {
+                    queries.push(encoded);
+                }
+            }
+        }
+    }
+    queries
+}
+
 async fn run_iot_subscriber(
     subscriptions: Receiver<Event>,
     state: StateHandle,
@@ -754,9 +774,33 @@ async fn run_iot_subscriber(
                     Ok(packet) => {
                         log::debug!("{packet:?}");
                         if let Some((sku, device_id)) = packet.sku_and_device() {
-                            {
+                            let (readback_queries, entry) = {
                                 let mut device = state.device_mut(sku, device_id).await;
                                 merge_iot_packet(&mut device, sku, &packet);
+                                let queries = h2800_change_ack_readbacks(&device, &packet);
+                                let entry = if queries.is_empty() {
+                                    None
+                                } else {
+                                    device
+                                        .undoc_device_info
+                                        .as_ref()
+                                        .map(|info| info.entry.clone())
+                                };
+                                (queries, entry)
+                            };
+                            if let (Some(entry), Some(iot)) = (entry, state.get_iot_client().await)
+                            {
+                                if iot.is_device_compatible(&entry) {
+                                    log::debug!(
+                                        "Requesting H2800 settings readback for {device_id} after change ACK"
+                                    );
+                                    if let Err(err) = iot.send_real(&entry, readback_queries).await
+                                    {
+                                        log::debug!(
+                                            "Failed to request H2800 readback for {device_id}: {err:#}"
+                                        );
+                                    }
+                                }
                             }
                             // Home Assistant's broker being away for a moment is
                             // no reason to end the Govee session
@@ -1403,5 +1447,30 @@ mod h2800_test {
 
         assert_eq!(device.h2800_brightness_pref, Some(1));
         assert_eq!(device.h2800_radar_config.unwrap().delay_seconds, 30);
+
+        // Phone-app radar change ACK (`a3 5e 01 ... fc`) triggers an immediate
+        // `aa 47 01` readback for H2800, and nothing for unrelated SKUs or
+        // `aa ...` readback replies.
+        let radar_ack_pkt: Packet = from_json(
+            r#"{
+                "sku": "H2800",
+                "device": "AA:BB:CC:DD:EE:FF:11:22",
+                "cmd": "ptReal",
+                "state": {},
+                "op": {
+                    "command": [
+                        "o14BAAAAAAAAAAAAAAAAAAAAAPw="
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            h2800_change_ack_readbacks(&device, &radar_ack_pkt),
+            crate::ble::query_h2800_radar_config().base64()
+        );
+        assert!(h2800_change_ack_readbacks(&device, &settings_pkt).is_empty());
+        let other_device = Device::new("H60A1", "AA:BB:CC:DD:EE:FF:11:33");
+        assert!(h2800_change_ack_readbacks(&other_device, &radar_ack_pkt).is_empty());
     }
 }
