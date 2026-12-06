@@ -66,6 +66,57 @@ New in the fourth pre-release:
 | Any device | Open the web page, choose **Report a problem** | Whether the report loads, shows nothing private, and the GitHub page opens filled in |
 | Tap-to-Run shortcuts | Run one | Whether it still works |
 
+New in the twenty-seventh pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| H6104 with account login | Set red, then green, with the strip on; then turn it off and pick a color | What the strip does each time |
+
+New in the twenty-sixth pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| H1250 with account login | Switch the main light and the ring separately, then switch the ring in the Govee app | Whether the lamp does it, and whether Home Assistant follows |
+
+New in the twenty-fifth pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| H2800 monitor light bar | Switch each zone and gradient, and set single segments | Whether the bar does it, and whether Home Assistant matches, also after changes in the Govee app |
+
+New in the twenty-fourth pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| H6104 with account login | Set red, then green, then a warm white; also pick a color while the strip is off | What the strip does each time |
+
+New in the twenty-third pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| A LAN light you can remove and add again in the Govee app | Remove it, restart the bridge, add it again, and wait about 20 minutes | Whether its name and effects appear without a restart |
+
+New in the twenty-second pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| H6104 with account login | Change the brightness in the Govee app or by voice | Whether Home Assistant shows the same value, at once and 15 minutes later |
+
+New in the twenty-first pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| H6104 | Set 1%, 50% and 100% brightness from Home Assistant, and wait a minute after each | Whether Home Assistant shows the value you set |
+
+New in the twentieth pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| H706A, H706B or H706C with LAN control | Color the first and last segment, then try `set-pixels` and `set-group-white` | Whether the right lights change, and whether the number of segments is right |
+| A cloud-only device | Switch it on and off from Home Assistant | Whether the switch stays where you put it |
+| A LAN light on a wall switch | Turn on **Unavailable When LAN Stops Answering**, cut its power for three minutes, restore it | Whether it shows unavailable, and how long it takes to come back |
+| H60A6 | Set the warmest and coolest white | Whether Home Assistant updates at once |
+
 New in the nineteenth pre-release:
 
 | You have | Try | Tell us |

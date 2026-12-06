@@ -64,6 +64,15 @@ To go back, stop this app and start the old one.
 * **Color temperature:** some lights now offer a narrower range, taken from
   Govee's data for that device.
 
+## "Service not enabled" at startup
+
+If the log repeats `Service not enabled` and then says the MQTT broker did not
+become available, but the **Mosquitto broker** app is running, restart
+Mosquitto broker and then start this app again. Home Assistant can lose the
+broker's details after a Supervisor restart
+([home-assistant/supervisor#7212](https://github.com/home-assistant/supervisor/issues/7212)).
+You do not need to set `mqtt_host` or a password by hand.
+
 ## Two-factor authentication
 
 1. Start with `govee_2fa_code` empty. Govee emails you a code.

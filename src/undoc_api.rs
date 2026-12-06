@@ -1289,6 +1289,21 @@ fn sendable_one_clicks(components: Vec<OneClickComponent>) -> Vec<ParsedOneClick
     result
 }
 
+/// Reads `segmentCount` without ever failing: a sensible group count
+/// (1-255, as a number or a numeric string) or `None`.
+fn lenient_segment_count<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = JsonValue::deserialize(deserializer)?;
+    let count = match &value {
+        JsonValue::Number(n) => n.as_u64(),
+        JsonValue::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    Ok(count.filter(|&c| (1..=255).contains(&c)).map(|c| c as u32))
+}
+
 /// One malformed group of shortcuts must not hide all the others
 fn deserialize_one_click_components<'de, D>(
     deserializer: D,
@@ -1653,6 +1668,13 @@ pub struct DeviceSettings {
     pub ic_sub_1: Option<u32>,
     #[serde(rename = "ic_sub_2")]
     pub ic_sub_2: Option<u32>,
+    /// Group count the app uses for segment control (follows the installed
+    /// length on the permanent outdoor lights).
+    /// Anything that is not a whole number from 1 to 255 (negative, a
+    /// string, a fraction) becomes `None`, so one odd value cannot fail
+    /// the whole device list (compare `pactType: -1`, wez#732).
+    #[serde(default, deserialize_with = "lenient_segment_count")]
+    pub segment_count: Option<u32>,
     pub secret_code: Option<Redacted<String>>,
     #[serde(deserialize_with = "boolean_int", default)]
     pub boil_water_completed_noti_on_off: bool,
@@ -1767,6 +1789,26 @@ fn embedded_json_with_policy<'de, T: DeserializeOwned, D: serde::de::Deserialize
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn an_odd_segment_count_does_not_break_the_device_list() {
+        let count = |raw: &str| -> Option<u32> {
+            let settings: DeviceSettings =
+                serde_json::from_str(&format!("{{\"segmentCount\": {raw}}}")).unwrap();
+            settings.segment_count
+        };
+        assert_eq!(count("20"), Some(20));
+        assert_eq!(count("\"20\""), Some(20));
+        assert_eq!(count("-1"), None);
+        assert_eq!(count("0"), None);
+        assert_eq!(count("300"), None);
+        assert_eq!(count("1.5"), None);
+        assert_eq!(count("\"lots\""), None);
+        assert_eq!(count("null"), None);
+        assert_eq!(count("[20]"), None);
+        let settings: DeviceSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.segment_count, None);
+    }
+
     use super::*;
 
     #[test]

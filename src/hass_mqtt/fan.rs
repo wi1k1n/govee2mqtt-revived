@@ -363,6 +363,11 @@ impl EntityInstance for Fan {
         publish_entity_config("fan", state, client, &self.fan.base, &self.fan).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.fan.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         let Some(device) = self.state.device_by_id(&self.device_id).await else {
             log::warn!(

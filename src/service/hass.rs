@@ -5,9 +5,9 @@ use crate::hass_mqtt::command_routes::{
     LIGHT_COMMAND_ROUTE, LIGHT_SEGMENT_COMMAND_ROUTE, MUSIC_SENSITIVITY_CLEAR_ROUTE,
     MUSIC_SENSITIVITY_COMMAND_ROUTE, NUMBER_COMMAND_ROUTE, ONECLICK_ROUTE, ONETAP_ADJUST_ROUTE,
     PURGE_CACHES_ROUTE, REQUEST_PLATFORM_DATA_ROUTE, SCENE_NEXT_ROUTE, SCENE_PREV_ROUTE,
-    SET_BRIGHTNESS_PREF_ROUTE, SET_MODE_SCENE_ROUTE, SET_MOTION_DISTANCE_ROUTE,
-    SET_MOTION_TIMEOUT_ROUTE, SET_MUSIC_PALETTE_ROUTE, SET_POWER_MEMORY_ROUTE,
-    SET_TEMPERATURE_ROUTE, SET_WORK_MODE_ROUTE, SWITCH_COMMAND_ROUTE,
+    SET_BRIGHTNESS_PREF_ROUTE, SET_GROUP_WHITE_ROUTE, SET_MODE_SCENE_ROUTE,
+    SET_MOTION_DISTANCE_ROUTE, SET_MOTION_TIMEOUT_ROUTE, SET_MUSIC_PALETTE_ROUTE, SET_PIXELS_ROUTE,
+    SET_POWER_MEMORY_ROUTE, SET_TEMPERATURE_ROUTE, SET_WORK_MODE_ROUTE, SWITCH_COMMAND_ROUTE,
 };
 use crate::hass_mqtt::enumerator::{
     enumerate_all_entites, enumerate_entities_for_device, enumerate_entities_for_devices,
@@ -25,6 +25,7 @@ use crate::service::state::StateHandle;
 use crate::temperature::TemperatureScale;
 use anyhow::Context;
 use async_channel::Receiver;
+use chrono::Utc;
 use mosquitto_rs::router::{MakeDispatcher, MqttRouter, Params, Payload, State};
 use mosquitto_rs::{Client, Event, QoS};
 use serde::{Deserialize, Serialize};
@@ -97,6 +98,8 @@ macro_rules! mqtt_routes {
             FAN_COMMAND_ROUTE => crate::hass_mqtt::fan::mqtt_fan_command,
             ENERGY_COUNTER_ROUTE => mqtt_energy_counter,
             AUTO_STOP_ROUTE => crate::hass_mqtt::switch::mqtt_set_auto_stop,
+            SET_PIXELS_ROUTE => mqtt_set_pixels,
+            SET_GROUP_WHITE_ROUTE => mqtt_set_group_white,
             SET_POWER_MEMORY_ROUTE => crate::hass_mqtt::select::mqtt_set_power_memory,
             SET_BRIGHTNESS_PREF_ROUTE => crate::hass_mqtt::number::mqtt_set_brightness_pref,
             ONETAP_ADJUST_ROUTE => mqtt_onetap_adjust,
@@ -489,41 +492,43 @@ pub struct HassClient {
 impl HassClient {
     async fn register_with_hass(&self, state: &StateHandle) -> anyhow::Result<()> {
         // Taken first: a device that appears while we work is picked up later
-        let known: Vec<String> = state
+        let known: Vec<ServiceDevice> = state
             .devices()
             .await
             .into_iter()
             .filter(|d| d.is_announceable())
-            .map(|d| d.id)
             .collect();
         let entities = enumerate_all_entites(state).await?;
 
         // Register the configs
         log::trace!("register_with_hass: register entities");
         entities.publish_config(state, self).await?;
-        state.note_announced_devices(known).await;
+        state.note_announced_devices(&known).await;
 
         self.finish_registration(state, &entities).await
     }
 
     /// Tells Home Assistant about devices that turned up after registration,
-    /// such as a light that was slow to answer LAN discovery. Only their own
-    /// configs are published, so that this doesn't bring back entities that
-    /// were deleted for other devices.
+    /// such as a light that was slow to answer LAN discovery, or that the
+    /// Platform API has only now described. Only their own configs are
+    /// published, so that this doesn't bring back entities that were deleted
+    /// for other devices.
     async fn register_late_devices(
         &self,
         state: &StateHandle,
         devices: &[ServiceDevice],
     ) -> anyhow::Result<()> {
         for device in devices {
-            log::info!("Found {device} after startup; adding it to Home Assistant");
+            if state.was_announced(&device.id).await {
+                log::info!("Govee now describes {device}; updating it in Home Assistant");
+            } else {
+                log::info!("Found {device} after startup; adding it to Home Assistant");
+            }
         }
         let mut entities = EntityList::new();
         enumerate_entities_for_devices(devices, state, &mut entities).await;
         entities.publish_config(state, self).await?;
-        state
-            .note_announced_devices(devices.iter().map(|d| d.id.clone()))
-            .await;
+        state.note_announced_devices(devices).await;
 
         self.finish_registration(state, &entities).await
     }
@@ -565,12 +570,17 @@ impl HassClient {
     /// Retained, so that Home Assistant gets it whenever it subscribes. A
     /// stopped bridge is still covered by the bridge availability topic.
     async fn publish_device_availability(&self, device: &ServiceDevice) -> anyhow::Result<()> {
-        if !offline_unavailable_enabled() {
+        if !device_availability_enabled() {
             return Ok(());
         }
         let topic = device_availability_topic_for_id(&topic_safe_id(device));
-        let online = device.device_state().and_then(|state| state.online);
-        let payload = device_availability_payload(online);
+        // Each setting only brings in its own evidence
+        let cloud_online = offline_unavailable_enabled()
+            .then(|| device.device_state().and_then(|state| state.online))
+            .flatten();
+        let lan_silent =
+            lan_offline_unavailable_enabled() && device.lan_stopped_answering(Utc::now());
+        let payload = device_availability_payload(cloud_online, lan_silent);
         log::trace!("{topic} -> {payload}");
         self.client
             .publish(topic, payload, QoS::AtMostOnce, true)
@@ -721,9 +731,23 @@ pub fn offline_unavailable_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Only an explicit "offline" counts; LAN and IoT updates do not say.
-fn device_availability_payload(online: Option<bool>) -> &'static str {
-    if online == Some(false) {
+/// Whether devices that stop answering LAN status requests become
+/// unavailable. Off by default, because a busy network can drop replies.
+pub fn lan_offline_unavailable_enabled() -> bool {
+    std::env::var("GOVEE_LAN_OFFLINE_UNAVAILABLE")
+        .map(|v| v == "true")
+        .unwrap_or(false)
+}
+
+/// Whether device entities depend on a per-device availability topic
+pub fn device_availability_enabled() -> bool {
+    offline_unavailable_enabled() || lan_offline_unavailable_enabled()
+}
+
+/// From Govee only an explicit "offline" counts; LAN and IoT updates do not
+/// say.
+fn device_availability_payload(cloud_online: Option<bool>, lan_silent: bool) -> &'static str {
+    if cloud_online == Some(false) || lan_silent {
         "offline"
     } else {
         "online"
@@ -868,6 +892,124 @@ fn default_music_sensitivity() -> u8 {
     crate::platform_api::DEFAULT_MUSIC_SENSITIVITY
 }
 
+/// Parse `"1-3,7"` style 1-based ranges into 0-based indices below `limit`.
+fn parse_one_based_ranges(spec: &str, limit: u32) -> anyhow::Result<Vec<u32>> {
+    let mut out = vec![];
+    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (part, part),
+        };
+        let a: u32 = a
+            .parse()
+            .with_context(|| format!("bad number in {part:?}"))?;
+        let b: u32 = b
+            .parse()
+            .with_context(|| format!("bad number in {part:?}"))?;
+        anyhow::ensure!(
+            a >= 1 && a <= b && b <= limit,
+            "range {part:?} is outside 1..={limit}"
+        );
+        out.extend((a - 1)..b);
+    }
+    anyhow::ensure!(!out.is_empty(), "no positions given in {spec:?}");
+    Ok(out)
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct SetPixelsCommand {
+    /// `"1-3:ff0000,5:#00ff00"`: 1-based light numbers, like the Govee app
+    leds: String,
+    #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
+    speed: Option<u8>,
+    #[serde(default)]
+    brightness: Option<u8>,
+}
+
+fn build_pixel_picture(
+    command: &SetPixelsCommand,
+    light_count: u16,
+) -> anyhow::Result<crate::ble::PixelPicture> {
+    let mut colors = vec![];
+    for part in command
+        .leds
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let (range, color) = part
+            .rsplit_once(':')
+            .with_context(|| format!("expected LIGHTS:RRGGBB, got {part:?}"))?;
+        let lights = parse_one_based_ranges(range, light_count as u32)?
+            .into_iter()
+            .map(|i| i as u16)
+            .collect();
+        colors.push((crate::music::parse_hex_color(color.trim())?, lights));
+    }
+    Ok(crate::ble::PixelPicture {
+        light_count,
+        colors,
+        background: match &command.background {
+            Some(text) => crate::music::parse_hex_color(text.trim())?,
+            None => [0, 0, 0],
+        },
+        speed: command.speed.unwrap_or(0),
+        brightness: command.brightness.unwrap_or(100),
+    })
+}
+
+/// `gv2mqtt/<id>/set-pixels` with a JSON payload like
+/// `{"leds": "1-3:ff0000,5:00ff00", "background": "000000", "speed": 0}`.
+///
+/// Sends a per-light picture over LAN to the permanent outdoor lights
+/// (H706A/B/C). Lights not listed show the background colour.
+async fn mqtt_set_pixels(
+    Payload(payload): Payload<String>,
+    Params(IdParameter { id }): Params<IdParameter>,
+    State(state): State<StateHandle>,
+) -> anyhow::Result<()> {
+    let command: SetPixelsCommand = serde_json::from_str(&payload)
+        .with_context(|| format!("parsing set-pixels payload {payload:?}"))?;
+    let device = state.resolve_device_for_control(&id).await?;
+    let light_count = crate::service::state::State::light_count_for(&device)
+        .with_context(|| format!("light count of {device} is unknown"))?;
+    let picture = build_pixel_picture(&command, light_count)?;
+    state.device_set_pixel_picture(&device, &picture).await
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct SetGroupWhiteCommand {
+    /// `"5-8"`: 1-based group numbers
+    groups: String,
+    kelvin: u32,
+}
+
+/// `gv2mqtt/<id>/set-group-white` with a JSON payload like
+/// `{"groups": "5-8", "kelvin": 2700}`.
+///
+/// Turns whole groups to real white (the white LEDs, 2000-9000 K) over LAN
+/// on the permanent outdoor lights (H706A/B/C).
+async fn mqtt_set_group_white(
+    Payload(payload): Payload<String>,
+    Params(IdParameter { id }): Params<IdParameter>,
+    State(state): State<StateHandle>,
+) -> anyhow::Result<()> {
+    let command: SetGroupWhiteCommand = serde_json::from_str(&payload)
+        .with_context(|| format!("parsing set-group-white payload {payload:?}"))?;
+    let device = state.resolve_device_for_control(&id).await?;
+    let group_count = device
+        .supports_segmented_rgb()
+        .map(|range| range.end)
+        .unwrap_or(crate::ble::GROUP_MASK_MAX_GROUPS)
+        .min(crate::ble::GROUP_MASK_MAX_GROUPS);
+    let groups = parse_one_based_ranges(&command.groups, group_count)?;
+    state
+        .device_set_group_white(&device, &groups, command.kelvin)
+        .await
+}
+
 fn music_palette_enabled(value: Option<&str>) -> bool {
     value == Some("true")
 }
@@ -937,7 +1079,7 @@ async fn mqtt_onetap_adjust(
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
     let device = state.resolve_device_for_control(&id).await?;
-    state.device_trigger_h2800_onetap_adjust(&device).await?;
+    state.device_trigger_onetap_adjust(&device).await?;
     Ok(())
 }
 
@@ -1437,24 +1579,21 @@ async fn mqtt_switch_command(
         state.device_power_on(&device, on).await?;
     } else if matches!(
         instance.as_str(),
-        "mainLightToggle"
-            | "backgroundLightToggle"
-            | "ambientLightToggle"
-            | "wallWashingLightToggle"
-            | "deskLightToggle"
-    ) {
+        "mainLightToggle" | "backgroundLightToggle"
+    ) || crate::ble::ZoneToggle::from_instance(&instance).is_some()
+    {
         state
             .device_set_element_toggle(&device, &instance, on)
             .await?;
         publish_assumed_toggle_state(&state, &device, &instance, on).await?;
-    } else if instance == "gradientToggle" {
+    } else if instance == crate::ble::GRADIENT_TOGGLE_INSTANCE {
         state.device_set_gradient_toggle(&device, on).await?;
         publish_assumed_toggle_state(&state, &device, &instance, on).await?;
     } else if instance == "buttonIndicator" {
-        state.device_set_h2800_button_indicator(&device, on).await?;
+        state.device_set_button_indicator(&device, on).await?;
         publish_assumed_toggle_state(&state, &device, &instance, on).await?;
     } else if instance == "motionMode" {
-        state.device_set_h2800_motion_mode(&device, on).await?;
+        state.device_set_motion_mode(&device, on).await?;
         publish_assumed_toggle_state(&state, &device, &instance, on).await?;
     } else if instance == "videoMode" {
         // Synthetic toggle (see CapabilitySwitch::video_mode); not a real
@@ -1931,6 +2070,8 @@ mod tests {
             ("gv2mqtt/fan/:id/command", "mqtt_fan_command"),
             ("gv2mqtt/energy/:id/counter", "mqtt_energy_counter"),
             ("gv2mqtt/:id/set-auto-stop", "mqtt_set_auto_stop"),
+            ("gv2mqtt/:id/set-pixels", "mqtt_set_pixels"),
+            ("gv2mqtt/:id/set-group-white", "mqtt_set_group_white"),
             ("gv2mqtt/:id/set-power-memory", "mqtt_set_power_memory"),
             (
                 "gv2mqtt/:id/set-brightness-pref",
@@ -2805,9 +2946,11 @@ mod device_availability_test {
 
     #[test]
     fn only_an_explicit_offline_report_counts() {
-        assert_eq!(device_availability_payload(Some(false)), "offline");
-        assert_eq!(device_availability_payload(Some(true)), "online");
-        assert_eq!(device_availability_payload(None), "online");
+        assert_eq!(device_availability_payload(Some(false), false), "offline");
+        assert_eq!(device_availability_payload(Some(true), false), "online");
+        assert_eq!(device_availability_payload(None, false), "online");
+        assert_eq!(device_availability_payload(None, true), "offline");
+        assert_eq!(device_availability_payload(Some(true), true), "offline");
     }
 }
 
@@ -2965,6 +3108,31 @@ mod broker_tls_test {
 
 #[cfg(test)]
 mod late_device_test {
+    #[test]
+    fn one_based_ranges_parse() {
+        assert_eq!(
+            parse_one_based_ranges("1-3, 5", 10).unwrap(),
+            vec![0, 1, 2, 4]
+        );
+        assert!(parse_one_based_ranges("0-2", 10).is_err());
+        assert!(parse_one_based_ranges("9-11", 10).is_err());
+        assert!(parse_one_based_ranges("", 10).is_err());
+    }
+
+    #[test]
+    fn pixel_command_builds_picture() {
+        let command: SetPixelsCommand = serde_json::from_str(
+            r##"{"leds":"1-3:ff0000,5:#00ff00","background":"010203","speed":0}"##,
+        )
+        .unwrap();
+        let picture = build_pixel_picture(&command, 90).unwrap();
+        assert_eq!(picture.colors[0], ([0xff, 0, 0], vec![0, 1, 2]));
+        assert_eq!(picture.colors[1], ([0, 0xff, 0], vec![4]));
+        assert_eq!(picture.background, [1, 2, 3]);
+        assert_eq!(picture.brightness, 100);
+        assert!(build_pixel_picture(&command, 4).is_err());
+    }
+
     use super::*;
     use crate::lan_api::LanDevice;
     use crate::service::state::{SceneCatalogCache, State as ServiceState};
@@ -3102,6 +3270,38 @@ mod late_device_test {
         }
         // Availability is not retained, so new entities need to hear it
         assert!(added.contains(&availability_topic()));
+        assert!(state.unannounced_devices().await.is_empty());
+
+        // fleshinachair/govee2mqtt-revived#14: a light added to the account
+        // while running is on the LAN first and described later
+        let info = serde_json::from_value(serde_json::json!({
+            "sku": "H607C",
+            "device": EARLY_ID,
+            "deviceName": "Porch",
+            "type": "devices.types.light",
+            "capabilities": []
+        }))
+        .unwrap();
+        state
+            .device_mut("H607C", EARLY_ID)
+            .await
+            .set_http_device_info(info);
+        let described = state.unannounced_devices().await;
+        assert_eq!(described.len(), 1);
+        assert_eq!(described[0].id, EARLY_ID);
+        assert!(state.was_announced(EARLY_ID).await);
+
+        client
+            .register_late_devices(&state, &described)
+            .await
+            .unwrap();
+        let updated = drain(&client, &topics).await;
+        let updated_configs = configs(&updated);
+        assert!(!updated_configs.is_empty());
+        for topic in updated_configs {
+            assert!(topic.contains("AABBCCDDEEFF0001"), "unexpected {topic}");
+        }
+        // Once only
         assert!(state.unannounced_devices().await.is_empty());
     }
 }

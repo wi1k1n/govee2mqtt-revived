@@ -1,4 +1,4 @@
-# Govee to MQTT (Revived): nineteenth pre-release
+# Govee to MQTT (Revived): twenty-seventh pre-release
 
 Based on [wez/govee2mqtt](https://github.com/wez/govee2mqtt) `2026.03.25-ab9deb66`.
 
@@ -10,8 +10,10 @@ over the LAN; on/off and the effect picker on the web page work with an H6062;
 the web page matches the Home Assistant theme; Rhythm and Stippling
 palettes work on an H60B2; **Unavailable When Offline** marked offline H601C
 lights unavailable (the way back is untested); moving from wez's add-on kept all
-121 entities on one setup (on the tenth pre-release); and on a Raspberry Pi it
-runs and every Tap-to-Run shortcut works, with a real Govee account.
+121 entities on one setup (on the tenth pre-release); on a Raspberry Pi it
+runs and every Tap-to-Run shortcut works, with a real Govee account; and on an
+H6104, brightness reads back correctly, whether set from Home Assistant, the
+Govee app or Alexa.
 Take a Home Assistant backup first. Moving from wez's add-on: see
 [the migration steps](README.md#migrating-from-wezgovee2mqtt-zero-entity-loss).
 What to try, and how to report it: [TESTING.md](TESTING.md).
@@ -23,6 +25,110 @@ cannot recover by itself, and relies on being restarted.
 
 References such as `wez#739` are issues and pull requests in
 [wez/govee2mqtt](https://github.com/wez/govee2mqtt).
+
+## New since the twenty-sixth pre-release
+
+* **A second trial for H6104 colour.** The colour is now sent over AWS IoT in
+  the strip's own command format, which its owner showed working over
+  Bluetooth, with a power-on in front of it. **It is not known whether the strip
+  accepts this over AWS IoT.** Colour temperature is unchanged and still does
+  nothing. Home Assistant may go on showing black. It needs your Govee account
+  login; to go back, add `H6104` to **No AWS IoT Control**
+  (`GOVEE_NO_IOT_CONTROL`). Worked out by the strip's owner, Pissbirne
+  (fork #13).
+
+## New since the twenty-fifth pre-release
+
+* **A trial for the H1250 main light and ring switches.** Govee's Platform API
+  accepts them but the lamp does nothing, so they are now sent over AWS IoT, as
+  for the H1270, which needs your Govee account login (fork #16). Reported and
+  measured by [SvKohn](https://github.com/SvKohn). **Not yet tried on an
+  H1250:** the lamp reports its state the same way as the H1270, but it is not
+  known whether it obeys the same command. After a restart the two switches may
+  show unknown until the lamp reports.
+
+## New since the twenty-fourth pre-release
+
+* **Govee H2800 monitor light bar**, by [wi1k1n](https://github.com/wi1k1n)
+  (fork #15). It is controlled over the local network, including its 16
+  segments without an API key, and gets switches for the ambient, wall-wash and
+  desk zones and for gradient. The author tried it on their own bar; the
+  maintainer has none. The bridge may now also control it over AWS IoT; to stop
+  that, add `H2800` to **No AWS IoT Control** (`GOVEE_NO_IOT_CONTROL`).
+  **Known limit:** a zone or gradient switch used over the local network is not
+  read back, so if the bar misses the command, Home Assistant can show the
+  wrong state. Without an account login those switches show unknown until you
+  use them.
+* **The H6104 colour trial did not work.** The strip's owner reports that it
+  ignores colour and colour temperature sent over AWS IoT too, and that nothing
+  else changed. The change is still in this build and has no effect on the
+  strip.
+
+## New since the twenty-third pre-release
+
+* **A trial for H6104 colour.** The strip ignores colour and colour temperature
+  sent through Govee's Platform API, so they are now sent over AWS IoT, which
+  needs your Govee account login. **It is not known whether the strip will
+  accept them.** Home Assistant may go on showing black, because Govee reports
+  no colour back for this strip. Power and brightness are unchanged. To go back,
+  add `H6104` to **No AWS IoT Control** (`GOVEE_NO_IOT_CONTROL`).
+* **Confirmed on an H6104:** the brightness fix in the twenty-second
+  pre-release, for changes made outside Home Assistant.
+
+## New since the twenty-second pre-release
+
+* **A lamp added to your Govee account while the bridge is running** now gets
+  its name and features in Home Assistant without a restart. It was found on
+  the local network first, and Home Assistant was never told what Govee said
+  about it afterwards
+  ([issue 14](https://github.com/fleshinachair/govee2mqtt-revived/issues/14)).
+  Allow up to about 20 minutes for the bridge to read Govee's list again.
+  Entity IDs created under the generic name keep it. Reported by
+  [Paulo Silveira](https://github.com/peas). Passes tests; not yet tried with a
+  real lamp.
+
+## New since the twenty-first pre-release
+
+* **H6104 brightness is also right after a change made outside Home
+  Assistant.** A change from Alexa or the Govee app arrives over AWS IoT on the
+  same 20 to 254 scale, and showed as full brightness until the next Platform
+  API check, up to 15 minutes later
+  ([issue 13](https://github.com/fleshinachair/govee2mqtt-revived/issues/13)).
+  Found and measured by Pissbirne, who also confirmed that the previous fix
+  works on their strip. This one passes tests with their reading, but has not
+  yet been tried on an H6104.
+
+## New since the twentieth pre-release
+
+* **H6104 brightness is shown correctly.** The strip takes brightness as 1 to
+  100 but Govee reports it from 20 to 254, so Home Assistant showed full
+  brightness from about 40% up, and the light looked as if it never updated
+  (wez#756). Measured and reported by Pissbirne. The fix passes tests with
+  those readings, but has not been tried on an H6104. Brightness read from the
+  status sensor or the web page is now a percentage for this model too.
+
+## New since the nineteenth pre-release
+
+* **H706A, H706B and H706C permanent outdoor lights** are controlled over the
+  LAN, one group at a time, and two new MQTT topics set a color for each light
+  (`set-pixels`) or turn groups to real white (`set-group-white`). See
+  [the topics](docs/MQTT_TOPICS.md). The number of segment lights can change to
+  match what your Govee account reports. From erikpendragon
+  ([pull request 7](https://github.com/fleshinachair/govee2mqtt-revived/pull/7)),
+  who tried it on an H706B; the H706A and H706C are untried.
+* **The power switch of a cloud-only device no longer flips back** just after
+  you change it (wez#695). Also from erikpendragon, who tried it on an H605C.
+* **New setting, Unavailable When LAN Stops Answering**, off unless you turn it
+  on: a LAN device that has not answered for about two minutes, such as one
+  switched off at the wall, shows as unavailable. Home Assistant cannot control
+  it until it answers again. [Details](docs/CONFIG.md#offline-devices). Not yet
+  tried on a real device.
+* **H60A6 white range** is now 2700 K to 6500 K, which the lamp can show. A
+  value outside it took about five seconds to appear in Home Assistant. From
+  logicallyincorrect (wez#757).
+* **"Service not enabled" at startup:** when the add-on gives up waiting for
+  the MQTT broker, it now says to restart the Mosquitto broker. Diagnosed by
+  erikpendragon.
 
 ## New since the eighteenth pre-release
 

@@ -1,5 +1,6 @@
-use crate::ble::{Base64HexBytes, SetSceneCode};
+use crate::ble::{Base64HexBytes, SegmentRgbLayout, SetSceneCode};
 use crate::lan_api::{Client, DiscoOptions};
+use crate::service::quirks::{resolve_quirk, LocalSegmentProtocol};
 use crate::undoc_api::GoveeUndocumentedApi;
 use anyhow::Context;
 use clap_num::maybe_hex;
@@ -29,12 +30,12 @@ enum SubCommand {
     Color {
         color: csscolorparser::Color,
     },
-    /// Set RGB color of a single 0-based segment via local ptReal (H6061/H6066/H2800)
+    /// Set RGB color of a single 0-based segment via local ptReal (H6061/H6066/H2800/H706)
     SegmentRgb {
         segment: u32,
         color: csscolorparser::Color,
     },
-    /// Set brightness (0..100) of a single 0-based segment via local ptReal (H6061/H6066/H2800)
+    /// Set brightness (0..100) of a single 0-based segment via local ptReal (H6061/H6066/H2800/H706)
     SegmentBrightness {
         segment: u32,
         percent: u8,
@@ -85,16 +86,33 @@ impl LanControlCommand {
             }
             SubCommand::SegmentRgb { segment, color } => {
                 let [r, g, b, _a] = color.to_rgba8();
-                device
-                    .send_segment_rgb_with_protocol(
-                        segment_protocol_for_sku(&device.sku),
-                        *segment,
-                        crate::lan_api::DeviceColor { r, g, b },
-                    )
-                    .await?;
+                let rgb = crate::lan_api::DeviceColor { r, g, b };
+                match resolve_quirk(&device.sku).and_then(|q| q.local_segment_protocol) {
+                    Some(LocalSegmentProtocol::GroupMaskPtReal) => {
+                        device.send_groups_rgb(&[*segment], rgb).await?;
+                    }
+                    Some(LocalSegmentProtocol::RgbicPtReal) => {
+                        device
+                            .send_segment_rgb(SegmentRgbLayout::Rgbic, *segment, rgb)
+                            .await?;
+                    }
+                    Some(LocalSegmentProtocol::HexaPtReal) | None => {
+                        device
+                            .send_segment_rgb(SegmentRgbLayout::Hexa, *segment, rgb)
+                            .await?;
+                    }
+                }
             }
             SubCommand::SegmentBrightness { segment, percent } => {
-                device.send_segment_brightness(*segment, *percent).await?;
+                match resolve_quirk(&device.sku).and_then(|q| q.local_segment_protocol) {
+                    Some(LocalSegmentProtocol::GroupMaskPtReal) => {
+                        device.send_groups_brightness(&[*segment], *percent).await?;
+                    }
+                    Some(LocalSegmentProtocol::HexaPtReal | LocalSegmentProtocol::RgbicPtReal)
+                    | None => {
+                        device.send_segment_brightness(*segment, *percent).await?;
+                    }
+                }
             }
             SubCommand::Scene { list, scene } => {
                 let mut scene_code_by_name = BTreeMap::new();
@@ -141,10 +159,4 @@ impl LanControlCommand {
 
         Ok(())
     }
-}
-
-fn segment_protocol_for_sku(sku: &str) -> crate::service::quirks::LocalSegmentProtocol {
-    crate::service::quirks::resolve_quirk(sku)
-        .and_then(|q| q.local_segment_protocol)
-        .unwrap_or(crate::service::quirks::LocalSegmentProtocol::HexaPtReal)
 }

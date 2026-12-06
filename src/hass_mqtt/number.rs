@@ -9,7 +9,7 @@ use crate::service::hass::{
     availability_topic, topic_safe_id, topic_safe_string, HassClient, IdParameter,
 };
 use crate::service::state::StateHandle;
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 use async_trait::async_trait;
 use mosquitto_rs::router::{Params, Payload, State};
 use serde::{Deserialize, Serialize};
@@ -143,6 +143,11 @@ impl WorkModeNumber {
 impl EntityInstance for WorkModeNumber {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.number.publish(state, client).await
+    }
+
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.number.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -315,6 +320,11 @@ impl EntityInstance for MusicSensitivityNumber {
         self.number.publish(state, client).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.number.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         self.notify_state_with(client).await
     }
@@ -332,11 +342,11 @@ fn parse_music_sensitivity(value: &str) -> anyhow::Result<u8> {
     Ok(parsed.round().clamp(0.0, 100.0) as u8)
 }
 
-fn h2800_brightness_pref_state_topic(device: &ServiceDevice) -> String {
+fn brightness_pref_state_topic(device: &ServiceDevice) -> String {
     format!("gv2mqtt/{}/notify-brightness-pref", topic_safe_id(device))
 }
 
-fn parse_h2800_brightness_pref(value: &str) -> anyhow::Result<u8> {
+fn parse_brightness_pref(value: &str) -> anyhow::Result<u8> {
     let parsed = value
         .trim()
         .parse::<f64>()
@@ -348,18 +358,18 @@ fn parse_h2800_brightness_pref(value: &str) -> anyhow::Result<u8> {
     Ok(parsed.round().clamp(1.0, 100.0) as u8)
 }
 
-/// Ambient light brightness preference (`1..=100`) for the Govee H2800.
-pub struct H2800BrightnessPrefNumber {
+/// Ambient light brightness preference (`1..=100`).
+pub struct BrightnessPrefNumber {
     number: NumberConfig,
     device_id: String,
     state: StateHandle,
 }
 
-impl H2800BrightnessPrefNumber {
+impl BrightnessPrefNumber {
     pub fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Self> {
         let id = topic_safe_id(device);
         let command_topic = instantiate_route(SET_BRIGHTNESS_PREF_ROUTE, &[("id", &id)])?;
-        let state_topic = h2800_brightness_pref_state_topic(device);
+        let state_topic = brightness_pref_state_topic(device);
         let unique_id = format!("gv2mqtt-{id}-brightness-pref");
 
         Ok(Self {
@@ -389,14 +399,14 @@ impl H2800BrightnessPrefNumber {
 }
 
 #[async_trait]
-impl EntityInstance for H2800BrightnessPrefNumber {
+impl EntityInstance for BrightnessPrefNumber {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.number.publish(state, client).await
     }
 
     #[cfg(test)]
-    fn unique_id(&self) -> Option<&str> {
-        Some(&self.number.base.unique_id)
+    fn unique_id(&self) -> &str {
+        &self.number.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -408,7 +418,7 @@ impl EntityInstance for H2800BrightnessPrefNumber {
             return Ok(());
         };
 
-        if let Some(pref) = device.h2800_brightness_pref {
+        if let Some(pref) = device.hardware_settings.brightness_pref {
             self.number.notify_state(client, &pref.to_string()).await?;
         }
         Ok(())
@@ -420,25 +430,26 @@ pub async fn mqtt_set_brightness_pref(
     Params(IdParameter { id }): Params<IdParameter>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    let pref = parse_h2800_brightness_pref(&value)?;
+    let pref = parse_brightness_pref(&value)?;
     let device = state.resolve_device_for_control(&id).await?;
     state
-        .device_set_h2800_brightness_pref(&device, pref)
-        .await?;
+        .device_set_brightness_pref(&device, pref)
+        .await
+        .context("mqtt_set_brightness_pref")?;
 
     if let Some(client) = state.get_hass_client().await {
         client
-            .publish(h2800_brightness_pref_state_topic(&device), pref.to_string())
+            .publish(brightness_pref_state_topic(&device), pref.to_string())
             .await?;
     }
     Ok(())
 }
 
-fn h2800_motion_timeout_state_topic(device: &ServiceDevice) -> String {
+fn motion_timeout_state_topic(device: &ServiceDevice) -> String {
     format!("gv2mqtt/{}/notify-motion-timeout", topic_safe_id(device))
 }
 
-fn parse_h2800_motion_timeout(value: &str) -> anyhow::Result<u16> {
+fn parse_motion_timeout(value: &str) -> anyhow::Result<u16> {
     let parsed = value
         .trim()
         .parse::<f64>()
@@ -453,18 +464,18 @@ fn parse_h2800_motion_timeout(value: &str) -> anyhow::Result<u16> {
     ) as u16)
 }
 
-/// mmWave radar delayed shut-off interval (`30..=900` seconds) for the Govee H2800.
-pub struct H2800MotionTimeoutNumber {
+/// mmWave radar delayed shut-off interval (`30..=900` seconds).
+pub struct MotionTimeoutNumber {
     number: NumberConfig,
     device_id: String,
     state: StateHandle,
 }
 
-impl H2800MotionTimeoutNumber {
+impl MotionTimeoutNumber {
     pub fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Self> {
         let id = topic_safe_id(device);
         let command_topic = instantiate_route(SET_MOTION_TIMEOUT_ROUTE, &[("id", &id)])?;
-        let state_topic = h2800_motion_timeout_state_topic(device);
+        let state_topic = motion_timeout_state_topic(device);
         let unique_id = format!("gv2mqtt-{id}-motion-timeout");
 
         Ok(Self {
@@ -494,14 +505,14 @@ impl H2800MotionTimeoutNumber {
 }
 
 #[async_trait]
-impl EntityInstance for H2800MotionTimeoutNumber {
+impl EntityInstance for MotionTimeoutNumber {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.number.publish(state, client).await
     }
 
     #[cfg(test)]
-    fn unique_id(&self) -> Option<&str> {
-        Some(&self.number.base.unique_id)
+    fn unique_id(&self) -> &str {
+        &self.number.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -513,7 +524,7 @@ impl EntityInstance for H2800MotionTimeoutNumber {
             return Ok(());
         };
 
-        if let Some(cfg) = device.h2800_radar_config {
+        if let Some(cfg) = device.hardware_settings.radar_config {
             let delay = cfg.delay_seconds.clamp(
                 crate::ble::H2800RadarConfig::MIN_DELAY_SECONDS,
                 crate::ble::H2800RadarConfig::MAX_DELAY_SECONDS,
@@ -529,16 +540,17 @@ pub async fn mqtt_set_motion_timeout(
     Params(IdParameter { id }): Params<IdParameter>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    let delay_seconds = parse_h2800_motion_timeout(&value)?;
+    let delay_seconds = parse_motion_timeout(&value)?;
     let device = state.resolve_device_for_control(&id).await?;
     state
-        .device_set_h2800_motion_timeout(&device, delay_seconds)
-        .await?;
+        .device_set_motion_timeout(&device, delay_seconds)
+        .await
+        .context("mqtt_set_motion_timeout")?;
 
     if let Some(client) = state.get_hass_client().await {
         client
             .publish(
-                h2800_motion_timeout_state_topic(&device),
+                motion_timeout_state_topic(&device),
                 delay_seconds.to_string(),
             )
             .await?;
@@ -1497,23 +1509,23 @@ mod test {
     }
 
     #[test]
-    fn h2800_number_parsers_clamp_valid_values_and_reject_non_finite_input() {
-        assert_eq!(parse_h2800_brightness_pref("0").unwrap(), 1);
-        assert_eq!(parse_h2800_brightness_pref(" 42.6 ").unwrap(), 43);
-        assert_eq!(parse_h2800_brightness_pref("100").unwrap(), 100);
-        assert_eq!(parse_h2800_brightness_pref("1000").unwrap(), 100);
-        assert!(parse_h2800_brightness_pref("NaN").is_err());
-        assert!(parse_h2800_brightness_pref("inf").is_err());
-        assert!(parse_h2800_brightness_pref("-inf").is_err());
-        assert!(parse_h2800_brightness_pref("abc").is_err());
+    fn hardware_settings_number_parsers_clamp_valid_values_and_reject_non_finite_input() {
+        assert_eq!(parse_brightness_pref("0").unwrap(), 1);
+        assert_eq!(parse_brightness_pref(" 42.6 ").unwrap(), 43);
+        assert_eq!(parse_brightness_pref("100").unwrap(), 100);
+        assert_eq!(parse_brightness_pref("1000").unwrap(), 100);
+        assert!(parse_brightness_pref("NaN").is_err());
+        assert!(parse_brightness_pref("inf").is_err());
+        assert!(parse_brightness_pref("-inf").is_err());
+        assert!(parse_brightness_pref("abc").is_err());
 
-        assert_eq!(parse_h2800_motion_timeout("0").unwrap(), 30);
-        assert_eq!(parse_h2800_motion_timeout("30").unwrap(), 30);
-        assert_eq!(parse_h2800_motion_timeout(" 120.4 ").unwrap(), 120);
-        assert_eq!(parse_h2800_motion_timeout("1000").unwrap(), 900);
-        assert!(parse_h2800_motion_timeout("NaN").is_err());
-        assert!(parse_h2800_motion_timeout("inf").is_err());
-        assert!(parse_h2800_motion_timeout("-inf").is_err());
-        assert!(parse_h2800_motion_timeout("").is_err());
+        assert_eq!(parse_motion_timeout("0").unwrap(), 30);
+        assert_eq!(parse_motion_timeout("30").unwrap(), 30);
+        assert_eq!(parse_motion_timeout(" 120.4 ").unwrap(), 120);
+        assert_eq!(parse_motion_timeout("1000").unwrap(), 900);
+        assert!(parse_motion_timeout("NaN").is_err());
+        assert!(parse_motion_timeout("inf").is_err());
+        assert!(parse_motion_timeout("-inf").is_err());
+        assert!(parse_motion_timeout("").is_err());
     }
 }

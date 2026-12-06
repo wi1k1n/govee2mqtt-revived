@@ -101,8 +101,8 @@ impl EntityInstance for DeviceLight {
     }
 
     #[cfg(test)]
-    fn unique_id(&self) -> Option<&str> {
-        Some(&self.light.base.unique_id)
+    fn unique_id(&self) -> &str {
+        &self.light.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {

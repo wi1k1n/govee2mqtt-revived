@@ -24,6 +24,7 @@ wait_for_mqtt() {
   done
 
   bashio::log.error "MQTT broker did not become available after ${max_attempts} attempts"
+  bashio::log.error "If Mosquitto broker is running, restart it, then start this app again. Home Assistant can lose the broker's details after a Supervisor restart."
   return 1
 }
 
@@ -128,6 +129,11 @@ fi
 if bashio::config.has_value offline_unavailable ; then
   GOVEE_OFFLINE_UNAVAILABLE="$(bashio::config offline_unavailable)"
   export GOVEE_OFFLINE_UNAVAILABLE
+fi
+
+if bashio::config.has_value lan_offline_unavailable ; then
+  GOVEE_LAN_OFFLINE_UNAVAILABLE="$(bashio::config lan_offline_unavailable)"
+  export GOVEE_LAN_OFFLINE_UNAVAILABLE
 fi
 
 if bashio::config.has_value disable_platform_mqtt ; then

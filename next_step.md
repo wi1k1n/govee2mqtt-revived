@@ -15,7 +15,105 @@ mappings come from reading issue text and code, not from reproducing bugs.
 
 ---
 
-## Status: nineteenth pre-release
+## Status: twenty-seventh pre-release
+
+On 2026-12-05: H6104 color is sent as the strip's own `33 05 02` frame over AWS
+IoT `ptReal`, after a power frame, as a trial; waiting for the reporter (fork
+#13). Color temperature still goes as `colorwc`, which the strip ignores. If
+color works, the next step could be reading it back from `aa 05 02`.
+
+---
+
+## Earlier status: twenty-sixth pre-release
+
+On 2026-12-05: H1250 main light and ring switches are sent over AWS IoT, as a
+trial; waiting for the reporter (fork #16). The H6104 reporter found over BLE
+that the strip takes color as a `33 05 02` frame, and suggests sending it over
+AWS IoT `ptReal` (fork #13); not yet done.
+
+---
+
+## Earlier status: twenty-fifth pre-release
+
+On 2026-12-05: merged fork #15 (H2800 lighting, by wi1k1n). The author tested it
+on their bar. Asked them to have zone and gradient values set over LAN confirmed
+in their second PR (settings and radar). The H6104 reporter found that the strip
+ignores color sent over AWS IoT (fork #13); the twenty-fourth's change is still
+in and could be removed. Not yet looked into: fork #16 (H1250 element toggles).
+
+---
+
+## Earlier status: twenty-fourth pre-release
+
+On 2026-12-05: H6104 color and color temperature are sent over AWS IoT, as a
+trial; waiting for the reporter (fork #13). Their other results: power-on
+brightness works, and AWS IoT reports the strip's color as zero.
+
+---
+
+## Earlier status: twenty-third pre-release
+
+Published as 2026.12.05.1406. Afterwards the H6104 reporter confirmed the
+twenty-second's AWS IoT fix on the device (fork #13, closed); say so in the next
+release notes. Asked them what AWS IoT reports as color (the Govee app can set
+it, the Platform API cannot) and to test brightness at power-on.
+
+On 2026-12-05: a device the Platform API describes only after registration is
+published to Home Assistant again (fork #14). Tests pass; not tried with a real
+lamp. Paulo reported `api_available: false` still after about 25 minutes, which
+the 10-minute discovery and 15-minute cache do not explain; asked about it.
+Paulo is to send a PR for fork #11.
+
+---
+
+## Earlier status: twenty-second pre-release
+
+On 2026-12-05: H6104 brightness that arrives over AWS IoT is converted too
+(fork #13). The reporter confirmed the twenty-first pre-release's Platform API
+fix; the AWS IoT one is untried on the device. The same reporter says the H6104
+ignores color and color temperature even when sent straight to Govee (wez#756;
+they are testing why), and that it came back at its own brightness after a power
+cycle (asked for a test).
+
+---
+
+## Earlier status: twenty-first pre-release
+
+On 2026-12-05: H6104 brightness reported by the Platform API (20 to 254) is read
+back as a percentage (wez#756). Tests pass; not tried on an H6104. The open
+items under the twentieth still stand, except that wez#756 now has the
+reporter's measurements and this fix.
+
+---
+
+## Earlier status: twentieth pre-release
+
+On 2026-12-05: merged fork #7 (H706A/B/C local control, cloud power fix); ported
+wez#757 (H60A6 white range); added opt-in `lan_offline_unavailable` (fork #12)
+and an add-on message for "Service not enabled" (fork #10, closed). Tests pass.
+Neither the new setting nor H706 has been tried here.
+
+Open:
+
+* Fork #9 (wi1k1n, H2800): not merged. The motion settings readback is rejected
+  on a second unit, and a default schedule can overwrite the app's. Asked to fix
+  and to consider splitting.
+* Fork #11 (Paulo): color lost when a LAN lamp powers on. Accepted their offer
+  to send a pull request.
+* Fork #12: waiting for a try of the new setting.
+* On one setup an H6062 stopped answering on the LAN for under two hours, around
+  the time a brightness change was sent from the web page, and returned without
+  a restart of the add-on. An H607C there also drops out. Cause not established.
+* H60B0 section control (wez#441): not started. See fork #5.
+* wez#756: H6104 brightness above 100; asked for the device's metadata.
+* Upstream pull requests worth a look, not requested: wez#755 (confirm LAN
+  commands in the background), wez#754 (prefer LAN scenes).
+* The web page loads its scripts from unpkg.com. Bundling them was offered, not
+  accepted.
+
+---
+
+## Earlier status: nineteenth pre-release
 
 On 2026-12-04: choosing a color on the web page did nothing through Home
 Assistant ingress; fixed, with effect names sent in the query, and web files are

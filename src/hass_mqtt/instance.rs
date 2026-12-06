@@ -1,6 +1,6 @@
 use crate::hass_mqtt::base::EntityConfig;
 use crate::service::hass::{
-    device_availability_topic_for_id, offline_unavailable_enabled, HassClient,
+    device_availability_enabled, device_availability_topic_for_id, HassClient,
 };
 use crate::service::state::StateHandle;
 use anyhow::Context;
@@ -15,9 +15,7 @@ pub trait EntityInstance: Send + Sync {
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()>;
 
     #[cfg(test)]
-    fn unique_id(&self) -> Option<&str> {
-        None
-    }
+    fn unique_id(&self) -> &str;
 }
 
 pub async fn publish_entity_config<T: Serialize>(
@@ -35,7 +33,7 @@ pub async fn publish_entity_config<T: Serialize>(
         unique_id = base.unique_id
     );
 
-    if offline_unavailable_enabled() {
+    if device_availability_enabled() {
         let config = serde_json::to_value(config).context("serializing entity config")?;
         client
             .publish_obj(topic, with_device_availability(config, base))
@@ -99,7 +97,7 @@ impl EntityList {
 
     #[cfg(test)]
     pub fn unique_ids(&self) -> Vec<&str> {
-        self.entities.iter().filter_map(|e| e.unique_id()).collect()
+        self.entities.iter().map(|e| e.unique_id()).collect()
     }
 
     pub async fn publish_config(

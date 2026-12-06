@@ -1,4 +1,4 @@
-use crate::ble::{Base64HexBytes, SetSceneCode};
+use crate::ble::{Base64HexBytes, SegmentRgbLayout, SetSceneCode};
 use crate::opt_env_var;
 use crate::platform_api::from_json;
 use crate::undoc_api::GoveeUndocumentedApi;
@@ -25,17 +25,21 @@ const SCAN_PORT: u16 = 4001;
 const LISTEN_PORT: u16 = 4002;
 /// The port on which govee devices listen for control requests
 const CMD_PORT: u16 = 4003;
+/// The multicast group of which govee LAN-API enabled devices are members
+const MULTICAST: IpAddr = IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250));
 
 #[cfg(test)]
 static TEST_CMD_PORTS: once_cell::sync::Lazy<StdMutex<HashMap<String, u16>>> =
     once_cell::sync::Lazy::new(|| StdMutex::new(HashMap::new()));
 
+/// Redirect `LanDevice::send_request` UDP packets for a specific device ID
+/// to an ephemeral local port during tests.
 #[cfg(test)]
-pub(crate) fn set_test_cmd_port(device_id: &str, port: u16) {
+pub(crate) fn set_test_cmd_port(device_id: impl Into<String>, port: u16) {
     TEST_CMD_PORTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(device_id.to_string(), port);
+        .insert(device_id.into(), port);
 }
 
 #[cfg(test)]
@@ -52,8 +56,6 @@ fn cmd_port_for_device(device_id: &str) -> u16 {
 fn cmd_port_for_device(_device_id: &str) -> u16 {
     CMD_PORT
 }
-/// The multicast group of which govee LAN-API enabled devices are members
-const MULTICAST: IpAddr = IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250));
 
 #[derive(clap::Parser, Debug)]
 pub struct LanDiscoArguments {
@@ -545,12 +547,8 @@ impl LanDevice {
         log::trace!("LanDevice::send_request to {:?} {msg:?}", self.ip);
         let client = udp_socket_for_target(self.ip).await?;
         let data = serde_json::to_string(&RequestMessage { msg })?;
-        client
-            .send_to(
-                data.as_bytes(),
-                (self.ip, cmd_port_for_device(&self.device)),
-            )
-            .await?;
+        let port = cmd_port_for_device(&self.device);
+        client.send_to(data.as_bytes(), (self.ip, port)).await?;
 
         Ok(())
     }
@@ -580,31 +578,24 @@ impl LanDevice {
             .await
     }
 
-    pub async fn send_segments_rgb_with_protocol(
+    pub async fn send_segments_rgb(
         &self,
-        protocol: crate::service::quirks::LocalSegmentProtocol,
+        layout: SegmentRgbLayout,
         segments: &[u32],
         color: DeviceColor,
     ) -> anyhow::Result<()> {
-        let encoded = match protocol {
-            crate::service::quirks::LocalSegmentProtocol::HexaPtReal => {
-                crate::ble::encode_hexa_segment_rgb(segments, color.r, color.g, color.b)?.base64()
-            }
-            crate::service::quirks::LocalSegmentProtocol::H2800PtReal => {
-                crate::ble::encode_h2800_segment_rgb(segments, color.r, color.g, color.b)?.base64()
-            }
-        };
+        let encoded =
+            crate::ble::encode_segment_rgb(layout, segments, color.r, color.g, color.b)?.base64();
         self.send_real(encoded).await
     }
 
-    pub async fn send_segment_rgb_with_protocol(
+    pub async fn send_segment_rgb(
         &self,
-        protocol: crate::service::quirks::LocalSegmentProtocol,
+        layout: SegmentRgbLayout,
         segment: u32,
         color: DeviceColor,
     ) -> anyhow::Result<()> {
-        self.send_segments_rgb_with_protocol(protocol, &[segment], color)
-            .await
+        self.send_segments_rgb(layout, &[segment], color).await
     }
 
     pub async fn send_segments_brightness(
@@ -612,12 +603,42 @@ impl LanDevice {
         segments: &[u32],
         percent: u8,
     ) -> anyhow::Result<()> {
-        let encoded = crate::ble::encode_hexa_segment_brightness(segments, percent)?.base64();
+        let encoded = crate::ble::encode_segment_brightness(segments, percent)?.base64();
         self.send_real(encoded).await
     }
 
     pub async fn send_segment_brightness(&self, segment: u32, percent: u8) -> anyhow::Result<()> {
         self.send_segments_brightness(&[segment], percent).await
+    }
+
+    /// Group colour for the H706 family (group bitmask frame).
+    pub async fn send_groups_rgb(&self, groups: &[u32], color: DeviceColor) -> anyhow::Result<()> {
+        let encoded = crate::ble::encode_group_rgb(groups, color.r, color.g, color.b)?.base64();
+        self.send_real(encoded).await
+    }
+
+    /// Group brightness for the H706 family (group bitmask frame).
+    pub async fn send_groups_brightness(&self, groups: &[u32], percent: u8) -> anyhow::Result<()> {
+        let encoded = crate::ble::encode_group_brightness(groups, percent)?.base64();
+        self.send_real(encoded).await
+    }
+
+    /// Group colour temperature on the real white LEDs of the H706 family.
+    pub async fn send_groups_white(&self, groups: &[u32], kelvin: u32) -> anyhow::Result<()> {
+        let encoded = crate::ble::encode_group_white(groups, kelvin)?.base64();
+        self.send_real(encoded).await
+    }
+
+    /// Per-light picture. The strip ignores the first picture after a colour
+    /// or white change, so the same frames go out twice.
+    pub async fn send_pixel_picture(
+        &self,
+        picture: &crate::ble::PixelPicture,
+    ) -> anyhow::Result<()> {
+        let encoded = crate::ble::encode_pixel_picture(picture)?.base64();
+        self.send_real(encoded.clone()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        self.send_real(encoded).await
     }
 
     pub async fn send_color_temperature_kelvin(

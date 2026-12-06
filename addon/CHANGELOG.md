@@ -1,5 +1,65 @@
 # Changelog
 
+## Twenty-seventh pre-release
+
+- Second trial for H6104 colour, sent in the strip's own command format
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Twenty-sixth pre-release
+
+- Trial: H1250 main light and ring switches are sent over AWS IoT, as the lamp
+  ignores them from the Platform API
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Twenty-fifth pre-release
+
+- Govee H2800 monitor light bar: local control, segments, and zone and gradient
+  switches, by wi1k1n
+- The H6104 colour trial did not work: the strip ignores it
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Twenty-fourth pre-release
+
+- Trial: H6104 colour and colour temperature are sent over AWS IoT, as the
+  strip ignores them from the Platform API
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Twenty-third pre-release
+
+- A lamp added to your Govee account while the bridge runs gets its name and
+  features without a restart
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Twenty-second pre-release
+
+- H6104 brightness is also shown correctly after a change from Alexa or the
+  Govee app
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Twenty-first pre-release
+
+- H6104 brightness is read correctly, so the light no longer looks stuck at
+  full
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Twentieth pre-release
+
+- H706A/B/C outdoor lights: local control per group, and per-light color and
+  white over MQTT (the number of segment lights can change)
+- The power switch of a cloud-only device no longer flips back
+- New setting: show a LAN device that stops answering as unavailable
+- H60A6 white range is 2700 K to 6500 K
+- The add-on says what to do when it cannot find the MQTT broker
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
 ## Nineteenth pre-release
 
 - Picking a color on the web page works when opened through Home Assistant

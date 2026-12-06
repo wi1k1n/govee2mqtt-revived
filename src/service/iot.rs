@@ -1,7 +1,7 @@
 use crate::ble::{Base64HexBytes, GoveeBlePacket, HumidifierAutoMode, NotifyHumidifierMode};
 use crate::lan_api::{DeviceColor, DeviceStatus};
 use crate::platform_api::from_json;
-use crate::service::device::Device;
+use crate::service::device::{reported_brightness_percent, Device};
 use crate::service::state::StateHandle;
 use crate::undoc_api::{ms_timestamp, DeviceEntry, LoginAccountResponse, ParsedOneClick};
 use crate::UndocApiArguments;
@@ -596,10 +596,11 @@ impl Packet {
 ///
 /// Extracted from the subscriber loop so tests can drive it with real
 /// payloads. One subtlety lives here rather than in `set_iot_device_status`:
-/// that setter re-stamps `last_iot_device_status_update` for every packet,
-/// including mode-less ones whose merge merely carries the cached `mode`
-/// forward. The mode observation time is therefore stamped at this merge,
-/// and only when the packet explicitly carries `state.mode`.
+/// that setter re-stamps `last_iot_device_status_update` for every
+/// light-state-bearing packet, including mode-less ones whose merge merely
+/// carries the cached `mode` forward. The mode observation time is therefore
+/// stamped at this merge, and only when the packet explicitly carries
+/// `state.mode`.
 fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
     let mut state = match device.iot_device_status.clone() {
         Some(state) => state,
@@ -615,21 +616,28 @@ fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
         },
     };
 
+    let mut state_updated = false;
     if let Some(v) = packet.state.brightness {
-        state.brightness = v;
+        // Converted here, as the cache can also be seeded from a state that
+        // is already a percentage
+        state.brightness = reported_brightness_percent(sku, v.into());
         state.on = v != 0;
+        state_updated = true;
     }
     if let Some(v) = packet.state.color {
         state.color = v;
         state.on = true;
+        state_updated = true;
     }
     if let Some(v) = packet.state.color_temperature_kelvin {
         state.color_temperature_kelvin = v;
         state.on = true;
+        state_updated = true;
     }
     if let Some(v) = packet.state.mode {
         state.mode = Some(v);
         device.last_iot_mode_update = Some(Utc::now());
+        state_updated = true;
     }
 
     if let Some(op) = &packet.op {
@@ -653,23 +661,23 @@ fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
                 GoveeBlePacket::NotifyElementState(params) => {
                     device.set_element_state(params);
                 }
-                GoveeBlePacket::NotifyH2800ZoneState(zones) => {
-                    device.set_h2800_zone_state(zones);
+                GoveeBlePacket::NotifyZoneState(zones) => {
+                    device.set_zone_state(zones);
                 }
                 GoveeBlePacket::NotifyGradientState(grad) => {
-                    device.set_gradient_state(grad.on);
+                    device.set_gradient_state_from_iot(grad.on);
                 }
-                GoveeBlePacket::NotifyH2800PowerMemory(mem) => {
-                    device.set_h2800_power_memory(mem.mode);
+                GoveeBlePacket::NotifyPowerMemory(mem) => {
+                    device.set_power_memory_from_iot(mem.mode);
                 }
-                GoveeBlePacket::NotifyH2800BrightnessPref(pref) => {
-                    device.set_h2800_brightness_pref(pref.pref);
+                GoveeBlePacket::NotifyBrightnessPref(pref) => {
+                    device.set_brightness_pref_from_iot(pref.pref);
                 }
-                GoveeBlePacket::NotifyH2800ButtonIndicator(ind) => {
-                    device.set_h2800_button_indicator(ind.on);
+                GoveeBlePacket::NotifyButtonIndicator(ind) => {
+                    device.set_button_indicator_from_iot(ind.on);
                 }
                 GoveeBlePacket::NotifyH2800RadarConfig(cfg) => {
-                    device.set_h2800_radar_config_from_iot(cfg.0);
+                    device.set_radar_config_from_iot(cfg.0);
                 }
                 GoveeBlePacket::NotifyKettleBaseStatus(status) => {
                     device.set_kettle_base_status(status);
@@ -687,6 +695,7 @@ fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
                         g: nl.g,
                         b: nl.b,
                     };
+                    state_updated = true;
                     device.set_nightlight_state(nl);
                 }
                 GoveeBlePacket::NotifyHumidifierAutoMode(HumidifierAutoMode {
@@ -703,10 +712,10 @@ fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
                 GoveeBlePacket::SetHumidifierMode(_)
                 | GoveeBlePacket::SetElementToggle(_)
                 | GoveeBlePacket::SetGradientToggle(_)
-                | GoveeBlePacket::SetH2800PowerMemory(_)
-                | GoveeBlePacket::SetH2800BrightnessPref(_)
-                | GoveeBlePacket::TriggerH2800OneTapAdjust(_)
-                | GoveeBlePacket::SetH2800ButtonIndicator(_)
+                | GoveeBlePacket::SetPowerMemory(_)
+                | GoveeBlePacket::SetBrightnessPref(_)
+                | GoveeBlePacket::TriggerOneTapAdjust(_)
+                | GoveeBlePacket::SetButtonIndicator(_)
                 | GoveeBlePacket::SetH2800RadarConfig(_)
                 | GoveeBlePacket::SetHumidifierNightlight(_) => {
                     // Ignore packets that are essentially echoing
@@ -722,15 +731,21 @@ fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
     }
 
     // Check on/off last, as we can synthesize "on"
-    // if the other fields are present
+    // if the other fields are present. Skip re-stamping `iot_device_status`
+    // when the packet carried no light-state fields (e.g. `ptReal` settings
+    // replies with `"state": {}`) so stale IoT light state cannot beat fresh
+    // LAN status or clear an active scene.
     if let Some(on_off) = packet.state.on_off {
         state.on = on_off != 0;
+        state_updated = true;
     }
-    device.set_iot_device_status(state);
+    if state_updated {
+        device.set_iot_device_status(state);
+    }
 }
 
-fn h2800_change_ack_readbacks(device: &Device, packet: &Packet) -> Vec<String> {
-    if !device.supports_h2800_hardware_settings() {
+fn settings_change_ack_readbacks(device: &Device, packet: &Packet) -> Vec<String> {
+    if !device.supports_hardware_settings() {
         return vec![];
     }
     let Some(op) = &packet.op else {
@@ -738,7 +753,7 @@ fn h2800_change_ack_readbacks(device: &Device, packet: &Packet) -> Vec<String> {
     };
     let mut queries = Vec::new();
     for bytes in &op.command {
-        if let Some(query) = crate::ble::h2800_change_ack_readback_query(bytes.as_bytes()) {
+        if let Some(query) = crate::ble::settings_change_ack_readback_query(bytes.as_bytes()) {
             for encoded in query.base64() {
                 if !queries.contains(&encoded) {
                     queries.push(encoded);
@@ -777,7 +792,7 @@ async fn run_iot_subscriber(
                             let (readback_queries, entry) = {
                                 let mut device = state.device_mut(sku, device_id).await;
                                 merge_iot_packet(&mut device, sku, &packet);
-                                let queries = h2800_change_ack_readbacks(&device, &packet);
+                                let queries = settings_change_ack_readbacks(&device, &packet);
                                 let entry = if queries.is_empty() {
                                     None
                                 } else {
@@ -917,6 +932,27 @@ mod test {
         )
         .unwrap();
         assert_eq!(packet.state.mode, None);
+    }
+
+    /// fleshinachair/govee2mqtt-revived#13: AWS IoT reported 159 for a strip
+    /// that was at 60%
+    #[test]
+    fn h6104_iot_brightness_is_converted_to_the_percentage_sent() {
+        let mut device = Device::new("H6104", "AA:BB:CC:DD:EE:FF:61:04");
+        let mut merge = |state: &str| {
+            let packet: Packet = serde_json::from_str(&format!(
+                r#"{{"sku":"H6104","device":"AA:BB:CC:DD:EE:FF:61:04","cmd":"status",
+                    "state":{state}}}"#
+            ))
+            .unwrap();
+            merge_iot_packet(&mut device, "H6104", &packet);
+            device.compute_iot_device_state().unwrap().brightness
+        };
+
+        assert_eq!(merge(r#"{"onOff":1,"brightness":159}"#), 60);
+        // A packet without brightness must not convert the cached value again
+        assert_eq!(merge(r#"{"onOff":1}"#), 60);
+        assert_eq!(merge(r#"{"onOff":0,"brightness":0}"#), 0);
     }
 
     /// A mode-bearing packet followed by a mode-less one: the merge carries
@@ -1308,34 +1344,29 @@ mod energy_test {
         assert!(packet.state.answers_other_client());
         assert_eq!(packet.state.uptime_seconds(), Some(325070));
     }
-}
-
-#[cfg(test)]
-mod h2800_test {
-    use super::*;
-    use crate::service::device::H2800ZoneState;
 
     #[test]
-    fn h2800_iot_status_decodes_zones_and_gradient() {
+    fn h2800_iot_decodes_zones_and_gradient() {
+        use crate::service::device::ZoneState;
+
         let mut device = Device::new("H2800", "AA:BB:CC:DD:EE:FF:11:22");
 
-        // Sanitized H2800 IoT status push: onOff=1, 60%, 3000K, gradient=ON (with
-        // trailing Kelvin bytes 0x0b 0xb8), zones ambient=ON wall_wash=OFF desk=ON.
+        // Captured H2800 status push: on, brightness 60, 3000K, gradient ON,
+        // ambient ON, wall_wash OFF, desk ON.
         let status_pkt: Packet =
             from_json(include_str!("../../test-data/h2800-iot-status.json")).unwrap();
-
         merge_iot_packet(&mut device, "H2800", &status_pkt);
 
         let status = device
             .iot_device_status
             .as_ref()
-            .expect("iot status must be populated");
+            .expect("iot status must be set");
         assert!(status.on);
         assert_eq!(status.brightness, 60);
         assert_eq!(status.color_temperature_kelvin, 3000);
         assert_eq!(
-            device.h2800_zone_state,
-            H2800ZoneState {
+            device.zone_state,
+            ZoneState {
                 ambient: Some(true),
                 wall_wash: Some(false),
                 desk: Some(true),
@@ -1361,8 +1392,8 @@ mod h2800_test {
         .unwrap();
         merge_iot_packet(&mut device, "H2800", &echo_pkt);
         assert_eq!(
-            device.h2800_zone_state,
-            H2800ZoneState {
+            device.zone_state,
+            ZoneState {
                 ambient: Some(true),
                 wall_wash: Some(false),
                 desk: Some(true),
@@ -1389,14 +1420,44 @@ mod h2800_test {
         merge_iot_packet(&mut device, "H2800", &off_pkt);
         assert!(!device.iot_device_status.unwrap().on);
         assert_eq!(
-            device.h2800_zone_state,
-            H2800ZoneState {
+            device.zone_state,
+            ZoneState {
                 ambient: Some(false),
                 wall_wash: Some(false),
                 desk: Some(false),
             }
         );
         assert_eq!(device.gradient_state, Some(false));
+    }
+
+    #[test]
+    fn empty_state_iot_packet_does_not_restamp_iot_device_status() {
+        let mut device = Device::new("H2800", "AA:BB:CC:DD:EE:FF:11:22");
+        let old_stamp = Utc::now() - chrono::Duration::minutes(10);
+        device.iot_device_status = Some(DeviceStatus {
+            on: false,
+            brightness: 10,
+            ..DeviceStatus::default()
+        });
+        device.last_iot_device_status_update = Some(old_stamp);
+
+        // Fresh LAN status says the light is ON; an IoT settings readback with
+        // `"state": {}` must not refresh `last_iot_device_status_update` and
+        // let the old IoT "off" status override LAN.
+        device.set_lan_device_status(DeviceStatus {
+            on: true,
+            brightness: 80,
+            ..DeviceStatus::default()
+        });
+
+        let settings_pkt: Packet =
+            from_json(include_str!("../../test-data/h2800-iot-settings.json")).unwrap();
+        merge_iot_packet(&mut device, "H2800", &settings_pkt);
+
+        assert_eq!(device.last_iot_device_status_update, Some(old_stamp));
+        let effective = device.device_state().expect("device state");
+        assert!(effective.on, "stale IoT off status must not override LAN");
+        assert_eq!(effective.brightness, 80);
     }
 
     #[test]
@@ -1408,11 +1469,11 @@ mod h2800_test {
 
         merge_iot_packet(&mut device, "H2800", &settings_pkt);
 
-        assert_eq!(device.h2800_power_memory, Some(2));
-        assert_eq!(device.h2800_brightness_pref, Some(1));
-        assert_eq!(device.h2800_button_indicator, Some(true));
+        assert_eq!(device.hardware_settings.power_memory, Some(2));
+        assert_eq!(device.hardware_settings.brightness_pref, Some(1));
+        assert_eq!(device.hardware_settings.button_indicator, Some(true));
         assert_eq!(
-            device.h2800_radar_config,
+            device.hardware_settings.radar_config,
             Some(crate::ble::H2800RadarConfig {
                 enabled: true,
                 start_hour: 0,
@@ -1425,6 +1486,7 @@ mod h2800_test {
                 ..crate::ble::H2800RadarConfig::default()
             })
         );
+        assert!(device.hardware_settings.radar_config_read_at.is_some());
 
         // Non-settings sub-registers (`aa 4b 01 01 00 00` and `aa 47 00 ...`)
         // must not overwrite the previously decoded values.
@@ -1445,10 +1507,13 @@ mod h2800_test {
         .unwrap();
         merge_iot_packet(&mut device, "H2800", &noise_pkt);
 
-        assert_eq!(device.h2800_brightness_pref, Some(1));
-        assert_eq!(device.h2800_radar_config.unwrap().delay_seconds, 30);
+        assert_eq!(device.hardware_settings.brightness_pref, Some(1));
+        assert_eq!(
+            device.hardware_settings.radar_config.unwrap().delay_seconds,
+            30
+        );
 
-        // Phone-app radar change ACK (`a3 5e 01 ... fc`) triggers an immediate
+        // Settings change ACK (`a3 5e 01 ... fc`) triggers an immediate
         // `aa 47 01` readback for H2800, and nothing for unrelated SKUs or
         // `aa ...` readback replies.
         let radar_ack_pkt: Packet = from_json(
@@ -1466,11 +1531,11 @@ mod h2800_test {
         )
         .unwrap();
         assert_eq!(
-            h2800_change_ack_readbacks(&device, &radar_ack_pkt),
+            settings_change_ack_readbacks(&device, &radar_ack_pkt),
             crate::ble::query_h2800_radar_config().base64()
         );
-        assert!(h2800_change_ack_readbacks(&device, &settings_pkt).is_empty());
+        assert!(settings_change_ack_readbacks(&device, &settings_pkt).is_empty());
         let other_device = Device::new("H60A1", "AA:BB:CC:DD:EE:FF:11:33");
-        assert!(h2800_change_ack_readbacks(&other_device, &radar_ack_pkt).is_empty());
+        assert!(settings_change_ack_readbacks(&other_device, &radar_ack_pkt).is_empty());
     }
 }

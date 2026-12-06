@@ -22,13 +22,33 @@ impl HumidityUnits {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum LocalSegmentProtocol {
     /// Govee Glide Hexa (H6061/H6066) `ptReal` 20-byte frames:
     /// RGB bitmask at bytes 9..=10, brightness bitmask at bytes 5..=6.
     HexaPtReal,
-    /// Govee Smart Monitor Light Bar (H2800) `ptReal` 20-byte frames:
-    /// RGB bitmask at bytes 12..=13, brightness bitmask at bytes 5..=6.
-    H2800PtReal,
+    /// Common RGBIC 16-segment `ptReal` 20-byte frames (hardware-verified on
+    /// H2800): RGB bitmask at bytes 12..=13, brightness bitmask at bytes 5..=6.
+    RgbicPtReal,
+    /// Govee permanent outdoor lights (H706A/B/C) `ptReal` frames with a
+    /// little-endian group bitmask: colour `33 05 15 01 RGB .. <4-byte mask>`,
+    /// brightness `33 05 15 02 <pct> <3-byte mask>`, real white
+    /// `33 05 15 01 00 00 00 <K> <white point> <3-byte mask>`. Each group is
+    /// five lights; the group count follows the installed length.
+    GroupMaskPtReal,
+}
+
+impl LocalSegmentProtocol {
+    /// Returns the 16-segment RGB frame layout for protocols that use the
+    /// 2-byte segment bitmask (`HexaPtReal` and `RgbicPtReal`), or `None` for
+    /// group-based protocols such as `GroupMaskPtReal`.
+    pub fn segment_rgb_layout(self) -> Option<crate::ble::SegmentRgbLayout> {
+        match self {
+            Self::HexaPtReal => Some(crate::ble::SegmentRgbLayout::Hexa),
+            Self::RgbicPtReal => Some(crate::ble::SegmentRgbLayout::Rgbic),
+            Self::GroupMaskPtReal => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -61,13 +81,15 @@ pub struct Quirk {
     /// If true, the device applies brightness, colour and effect commands
     /// while staying switched off, so it has to be switched on as well
     pub explicit_power_on: bool,
-    /// If true, `SetElementToggle` is hardware-verified over local LAN `ptReal`.
-    /// Devices without this flag (such as H1270) keep using IoT `ptReal`.
-    pub lan_element_toggle: bool,
-    /// If true, the device exposes the H2800 monitor-bar `ptReal` feature set
-    /// (3-zone `0x36`, gradient `0xa3`, power-off memory `0x41`, ambient
-    /// calibration `0x4b`, button indicator `0x48`, and mmWave radar `0x47`).
-    pub h2800_hardware_settings: bool,
+    /// If true, the device exposes 3-zone (`0x36`) and gradient (`0xa3` /
+    /// `0x05 0x15`) toggles over local LAN `ptReal` and AWS IoT `ptReal`,
+    /// falling back to the Platform API when LAN is absent and IoT is
+    /// unavailable or disabled via `GOVEE_NO_IOT_CONTROL`.
+    pub zone_toggles: bool,
+    /// If true, the device exposes hardware settings over `ptReal`
+    /// (power-off memory `0x41`, ambient calibration `0x4b`, button
+    /// indicator `0x48`, and mmWave radar `0x47`).
+    pub hardware_settings: bool,
 }
 
 impl Quirk {
@@ -95,8 +117,8 @@ impl Quirk {
             show_as_preset_buttons: None,
             energy_monitoring: false,
             explicit_power_on: false,
-            lan_element_toggle: false,
-            h2800_hardware_settings: false,
+            zone_toggles: false,
+            hardware_settings: false,
         }
     }
 
@@ -208,13 +230,13 @@ impl Quirk {
         self
     }
 
-    pub fn with_lan_element_toggle(mut self) -> Self {
-        self.lan_element_toggle = true;
+    pub fn with_zone_toggles(mut self) -> Self {
+        self.zone_toggles = true;
         self
     }
 
-    pub fn with_h2800_hardware_settings(mut self) -> Self {
-        self.h2800_hardware_settings = true;
+    pub fn with_hardware_settings(mut self) -> Self {
+        self.hardware_settings = true;
         self
     }
 
@@ -275,6 +297,11 @@ fn load_quirks() -> HashMap<String, Quirk> {
         // <https://github.com/wez/govee2mqtt/issues/511>
         Quirk::lan_api_capable_light("H6022", BULB).with_color_temp_range(2700, 6500),
         Quirk::lan_api_capable_light("H6020", DESK).with_color_temp_range(2700, 6500),
+        // The H60A6 ceiling light clamps colour temperature to 2700K - 6500K.
+        // With the LAN fallback range (2000, 9000), a request outside that is
+        // never confirmed, so its state is only published after the 5 s
+        // confirmation deadline. Otherwise the same as the LAN fallback.
+        Quirk::lan_api_capable_light("H60A6", BULB).with_color_temp_range(2700, 6500),
         Quirk::lan_api_capable_light("H610A", STRIP),
         // At the time of writing, the metadata
         // returned by Govee is completely bogus for this
@@ -417,13 +444,16 @@ fn load_quirks() -> HashMap<String, Quirk> {
             .with_platform_temperature_sensor_units(TemperatureUnits::Fahrenheit)
             .with_show_as_preset_modes(&["Tea", "Coffee", "DIY"]),
         // Govee Smart Monitor Light Bar (H2800): hardware-verified LAN API,
-        // 2700-6500K color temperature range, 16 RGBIC segments, LAN zone/gradient
-        // toggles, and hardware settings over local ptReal (FW BLE 1.00.21 / Wi-Fi 1.01.14).
+        // 2700-6500K color temperature range, 16 local RGBIC segments,
+        // 3-zone/gradient toggles, and hardware settings over local ptReal
+        // (FW BLE 1.00.21 / Wi-Fi 1.01.14;
+        // fleshinachair/govee2mqtt-revived#9,
+        // fleshinachair/govee2mqtt-revived#15).
         Quirk::lan_api_capable_light("H2800", DESK)
             .with_color_temp_range(2700, 6500)
-            .with_local_segments(LocalSegmentProtocol::H2800PtReal, 16)
-            .with_lan_element_toggle()
-            .with_h2800_hardware_settings(),
+            .with_local_segments(LocalSegmentProtocol::RgbicPtReal, 16)
+            .with_zone_toggles()
+            .with_hardware_settings(),
         // Lights from the list of LAN API enabled devices
         // at <https://app-h5.govee.com/user-manual/wlan-guide>
         Quirk::lan_api_capable_light("H6072", FLOOR_LAMP),
@@ -533,7 +563,14 @@ fn load_quirks() -> HashMap<String, Quirk> {
         Quirk::lan_api_capable_light("H7066", SPOTLIGHT),
         Quirk::lan_api_capable_light("H7067", OUTDOOR_LAMP).with_color_temp_range(2700, 6500),
         Quirk::lan_api_capable_light("H7069", OUTDOOR_LAMP).with_color_temp_range(2700, 6500),
-        Quirk::lan_api_capable_light("H706A", OUTDOOR_LAMP),
+        // Permanent Outdoor Lights Pro. Group count follows the installed
+        // length; 18 groups verified on a 90-light H706B.
+        Quirk::lan_api_capable_light("H706A", OUTDOOR_LAMP)
+            .with_local_segments(LocalSegmentProtocol::GroupMaskPtReal, 18),
+        Quirk::lan_api_capable_light("H706B", OUTDOOR_LAMP)
+            .with_local_segments(LocalSegmentProtocol::GroupMaskPtReal, 18),
+        Quirk::lan_api_capable_light("H706C", OUTDOOR_LAMP)
+            .with_local_segments(LocalSegmentProtocol::GroupMaskPtReal, 18),
         Quirk::lan_api_capable_light("H7075", WALL_SCONCE),
         Quirk::lan_api_capable_light("H7087", STRING).with_color_temp_range(2700, 6500),
         Quirk::lan_api_capable_light("H70B1", STRING),
@@ -652,6 +689,28 @@ mod test {
     }
 
     #[test]
+    fn h60a6_is_the_lan_fallback_with_its_real_color_temp_range() {
+        let quirk = resolve_quirk("H60A6").expect("H60A6 quirk");
+        assert_eq!(quirk.color_temp_range, Some((2700, 6500)));
+
+        // Everything else matches what an unknown LAN light gets
+        // (Device::resolve_quirk), so only the range changes.
+        let fallback = Quirk::light("H60A6", BULB).with_lan_api();
+        assert_eq!(quirk.icon, fallback.icon);
+        assert_eq!(quirk.device_type, fallback.device_type);
+        assert_eq!(quirk.supports_rgb, fallback.supports_rgb);
+        assert_eq!(quirk.supports_brightness, fallback.supports_brightness);
+        assert_eq!(quirk.lan_api_capable, fallback.lan_api_capable);
+        assert_eq!(quirk.iot_api_supported, fallback.iot_api_supported);
+        assert_eq!(quirk.avoid_platform_api, fallback.avoid_platform_api);
+        assert_eq!(quirk.ble_only, fallback.ble_only);
+        assert_eq!(
+            quirk.show_as_preset_buttons,
+            fallback.show_as_preset_buttons
+        );
+    }
+
+    #[test]
     fn h2800_is_a_lan_capable_monitor_light_bar_with_local_segments() {
         let quirk = resolve_quirk("H2800").expect("H2800 quirk must be registered");
         assert_eq!(quirk.device_type, DeviceType::Light);
@@ -661,10 +720,10 @@ mod test {
         assert_eq!(quirk.color_temp_range, Some((2700, 6500)));
         assert_eq!(
             quirk.local_segment_protocol,
-            Some(LocalSegmentProtocol::H2800PtReal)
+            Some(LocalSegmentProtocol::RgbicPtReal)
         );
         assert_eq!(quirk.default_segment_count, Some(16));
-        assert!(quirk.lan_element_toggle);
-        assert!(quirk.h2800_hardware_settings);
+        assert!(quirk.zone_toggles);
+        assert!(quirk.hardware_settings);
     }
 }

@@ -1,4 +1,5 @@
 use anyhow::anyhow;
+use anyhow::Context;
 use once_cell::sync::Lazy;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use serde::{Deserialize, Deserializer};
@@ -300,8 +301,10 @@ impl PacketManager {
         // panel and halo ring. Its mainLightToggle/backgroundLightToggle
         // instances in the Platform API return success but do nothing, so this
         // packet, sent over IoT ptReal, is the only way to control them.
+        // The H1250 Ceiling Light Pro behaves the same and reports the same
+        // `aa 30` status (fleshinachair/govee2mqtt-revived#16).
         all_codecs.push(packet!(
-            &["H1270"],
+            &["H1270", "H1250"],
             SetElementToggle,
             SetElementToggle,
             0x33,
@@ -311,7 +314,7 @@ impl PacketManager {
         ));
 
         all_codecs.push(packet!(
-            &["H1270"],
+            &["H1270", "H1250"],
             NotifyElementState,
             NotifyElementState,
             0xaa,
@@ -320,9 +323,10 @@ impl PacketManager {
             background,
         ));
 
-        // The H2800 Smart Monitor Light Bar has 3 independently switchable zones
-        // (0=ambient, 1=wall_wash, 2=desk) plus a gradient toggle, all verified
-        // over local LAN ptReal and AWS IoT.
+        // 3-zone fixtures (hardware-verified on H2800 FW BLE 1.00.21 / Wi-Fi
+        // 1.01.14): zones 0=ambient, 1=wall_wash, 2=desk (`33 36 <zone> <on>`),
+        // status (`aa 36 <ambient> <wall_wash> <desk>`), and color gradient
+        // (`33 a3 <on>`).
         all_codecs.push(packet!(
             &["H2800"],
             SetElementToggle,
@@ -335,8 +339,8 @@ impl PacketManager {
 
         all_codecs.push(packet!(
             &["H2800"],
-            NotifyH2800ZoneState,
-            NotifyH2800ZoneState,
+            NotifyZoneState,
+            NotifyZoneState,
             0xaa,
             0x36,
             ambient,
@@ -353,18 +357,23 @@ impl PacketManager {
             on,
         ));
 
-        // H2800 reports gradient in `aa 05 15 <on: 0|1> <kelvin_hi> <kelvin_lo> 00*13 <xor>`
-        // (status pushes, where bytes 4..=5 carry the active Kelvin value or 0 in RGB mode)
-        // and in `aa a3 <on: 0|1> 00*16 <xor>` (direct gradient readback).
+        // Hardware-verified on H2800 (FW BLE 1.00.21 / Wi-Fi 1.01.14): toggling
+        // only Gradient ON -> OFF in the Govee app (`33 a3` ACK) flipped
+        // `aa 05 15 <on> <kelvin_hi> <kelvin_lo> 00*13 <xor>` byte 3 from 0x01
+        // to 0x00 while every other status register remained byte-identical;
+        // subsequent segment RGB/brightness writes, recalibration, and power
+        // cycles left byte 3 at 0x00, matching explicit `aa a3` readbacks
+        // (`01` when ON, `00` when OFF). Unsolicited IoT `status` pushes only
+        // include `aa 05 15` (never `aa a3`), so both forms are decoded here.
         all_codecs.push(PacketCodec::new(
             &["H2800"],
-            |value: &NotifyGradientState| Ok(finish(vec![0xaa, 0x05, 0x15, btoi(value.on)])),
+            |value: &NotifyGradientState| Ok(finish(vec![0xaa, 0xa3, btoi(value.on)])),
             |data| {
                 let Ok(frame): Result<&[u8; 20], _> = data.try_into() else {
-                    anyhow::bail!("unexpected frame length for H2800 NotifyGradientState");
+                    anyhow::bail!("unexpected frame length for NotifyGradientState");
                 };
                 let on = match frame {
-                    [0xaa, 0x05, 0x15, on @ (0 | 1), _, _, tail @ .., _xor]
+                    [0xaa, 0x05, 0x15, on @ (0 | 1), _kelvin_hi, _kelvin_lo, tail @ .., _xor]
                         if tail.iter().all(|&b| b == 0) =>
                     {
                         *on == 1
@@ -372,7 +381,7 @@ impl PacketManager {
                     [0xaa, 0xa3, on @ (0 | 1), tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
                         *on == 1
                     }
-                    _ => anyhow::bail!("unexpected bytes for H2800 NotifyGradientState"),
+                    _ => anyhow::bail!("unexpected bytes for NotifyGradientState"),
                 };
                 Ok(GoveeBlePacket::NotifyGradientState(NotifyGradientState {
                     on,
@@ -382,8 +391,8 @@ impl PacketManager {
 
         all_codecs.push(packet!(
             &["H2800"],
-            SetH2800PowerMemory,
-            SetH2800PowerMemory,
+            SetPowerMemory,
+            SetPowerMemory,
             0x33,
             0x41,
             0x02,
@@ -392,8 +401,8 @@ impl PacketManager {
 
         all_codecs.push(packet!(
             &["H2800"],
-            NotifyH2800PowerMemory,
-            NotifyH2800PowerMemory,
+            NotifyPowerMemory,
+            NotifyPowerMemory,
             0xaa,
             0x41,
             0x02,
@@ -402,25 +411,25 @@ impl PacketManager {
 
         all_codecs.push(packet!(
             &["H2800"],
-            SetH2800BrightnessPref,
-            SetH2800BrightnessPref,
+            SetBrightnessPref,
+            SetBrightnessPref,
             0x33,
             0x4b,
             0x02,
             pref,
         ));
 
-        // H2800 reports ambient brightness preference in both the auto-pushed
-        // status form (`aa 4b 01 01 02 <pref>`) and the sub-register readback
+        // Ambient brightness preference arrives in both the auto-pushed status
+        // form (`aa 4b 01 01 02 <pref>`) and the sub-register readback
         // (`aa 4b 02 <pref>`). Reject `aa 4b 01 01 00 00` and out-of-range
         // values outside `1..=100` so an unrelated 0x4b reply never corrupts
         // the preference.
         all_codecs.push(PacketCodec::new(
             &["H2800"],
-            |value: &NotifyH2800BrightnessPref| Ok(finish(vec![0xaa, 0x4b, 0x02, value.pref])),
+            |value: &NotifyBrightnessPref| Ok(finish(vec![0xaa, 0x4b, 0x02, value.pref])),
             |data| {
                 let Ok(frame): Result<&[u8; 20], _> = data.try_into() else {
-                    anyhow::bail!("unexpected frame length for H2800 NotifyH2800BrightnessPref");
+                    anyhow::bail!("unexpected frame length for NotifyBrightnessPref");
                 };
                 let pref = match frame {
                     [0xaa, 0x4b, 0x01, 0x01, 0x02, pref, tail @ .., _xor]
@@ -435,37 +444,29 @@ impl PacketManager {
                 };
                 anyhow::ensure!(
                     (1..=100).contains(&pref),
-                    "H2800 brightness preference {pref} out of range"
+                    "brightness preference {pref} out of range"
                 );
-                Ok(GoveeBlePacket::NotifyH2800BrightnessPref(
-                    NotifyH2800BrightnessPref { pref },
-                ))
+                Ok(GoveeBlePacket::NotifyBrightnessPref(NotifyBrightnessPref {
+                    pref,
+                }))
             },
         ));
 
         all_codecs.push(PacketCodec::new(
             &["H2800"],
-            |_value: &TriggerH2800OneTapAdjust| Ok(finish(vec![0x33, 0x4b, 0x03, 0x01])),
-            |data| {
-                let body = data.get(..data.len().saturating_sub(1)).unwrap_or_default();
-                let Some(head) = body.get(..4) else {
-                    anyhow::bail!("EOF");
-                };
-                anyhow::ensure!(
-                    head == [0x33, 0x4b, 0x03, 0x01]
-                        && body.get(4..).unwrap_or_default().iter().all(|&b| b == 0),
-                    "unexpected bytes for TriggerH2800OneTapAdjust"
-                );
-                Ok(GoveeBlePacket::TriggerH2800OneTapAdjust(
-                    TriggerH2800OneTapAdjust {},
-                ))
+            |_value: &TriggerOneTapAdjust| Ok(finish(vec![0x33, 0x4b, 0x03, 0x01])),
+            |data| match <&[u8; 20]>::try_from(data) {
+                Ok([0x33, 0x4b, 0x03, 0x01, tail @ .., _xor]) if tail.iter().all(|&b| b == 0) => {
+                    Ok(GoveeBlePacket::TriggerOneTapAdjust(TriggerOneTapAdjust {}))
+                }
+                _ => anyhow::bail!("unexpected bytes for TriggerOneTapAdjust"),
             },
         ));
 
         all_codecs.push(packet!(
             &["H2800"],
-            SetH2800ButtonIndicator,
-            SetH2800ButtonIndicator,
+            SetButtonIndicator,
+            SetButtonIndicator,
             0x33,
             0x48,
             on,
@@ -473,8 +474,8 @@ impl PacketManager {
 
         all_codecs.push(packet!(
             &["H2800"],
-            NotifyH2800ButtonIndicator,
-            NotifyH2800ButtonIndicator,
+            NotifyButtonIndicator,
+            NotifyButtonIndicator,
             0xaa,
             0x48,
             on,
@@ -1199,65 +1200,106 @@ pub struct NotifyElementState {
     pub background: bool,
 }
 
-/// Reported by the H2800 Smart Monitor Light Bar in `aa 36 <ambient> <wall_wash> <desk>`.
+/// Platform API instance name for color gradient blending.
+pub const GRADIENT_TOGGLE_INSTANCE: &str = "gradientToggle";
+
+/// Independently switchable zones on 3-zone fixtures such as the H2800
+/// (`33 36 <element> <on>` / `aa 36 <ambient> <wall_wash> <desk>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoneToggle {
+    Ambient,
+    WallWash,
+    Desk,
+}
+
+impl ZoneToggle {
+    pub const ALL: [Self; 3] = [Self::Ambient, Self::WallWash, Self::Desk];
+
+    pub fn from_instance(instance: &str) -> Option<Self> {
+        match instance {
+            "ambientLightToggle" => Some(Self::Ambient),
+            "wallWashingLightToggle" => Some(Self::WallWash),
+            "deskLightToggle" => Some(Self::Desk),
+            _ => None,
+        }
+    }
+
+    pub const fn instance(self) -> &'static str {
+        match self {
+            Self::Ambient => "ambientLightToggle",
+            Self::WallWash => "wallWashingLightToggle",
+            Self::Desk => "deskLightToggle",
+        }
+    }
+
+    pub const fn element_index(self) -> u8 {
+        match self {
+            Self::Ambient => 0,
+            Self::WallWash => 1,
+            Self::Desk => 2,
+        }
+    }
+}
+
+/// Reported per-zone power state in `aa 36 <ambient> <wall_wash> <desk>`.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct NotifyH2800ZoneState {
+pub struct NotifyZoneState {
     pub ambient: bool,
     pub wall_wash: bool,
     pub desk: bool,
 }
 
-/// Toggles color gradient blending (`33 a3 <on>` on H2800).
+/// Toggles color gradient blending (`33 a3 <on>`).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct SetGradientToggle {
     pub on: bool,
 }
 
-/// Reported gradient state (`aa 05 15 <on> ...` on H2800).
+/// Reported gradient blending state (`aa 05 15 <on> ...` or `aa a3 <on>`).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NotifyGradientState {
     pub on: bool,
 }
 
-/// Sets H2800 Power-Off Memory behavior (`33 41 02 <0|1|2>`):
+/// Sets Power-Off Memory behavior (`33 41 02 <0|1|2>`):
 /// 0 = previous status, 1 = stay on, 2 = stay off.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct SetH2800PowerMemory {
+pub struct SetPowerMemory {
     pub mode: u8,
 }
 
-/// Reported H2800 Power-Off Memory (`aa 41 02 <0|1|2>`).
+/// Reported Power-Off Memory (`aa 41 02 <0|1|2>`).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct NotifyH2800PowerMemory {
+pub struct NotifyPowerMemory {
     pub mode: u8,
 }
 
-/// Sets H2800 Ambient Light Brightness Preference (`33 4b 02 <1..=100>`).
+/// Sets Ambient Light Brightness Preference (`33 4b 02 <1..=100>`).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct SetH2800BrightnessPref {
+pub struct SetBrightnessPref {
     pub pref: u8,
 }
 
-/// Reported H2800 Ambient Light Brightness Preference (`aa 4b 01 01 02 <pref>`
+/// Reported Ambient Light Brightness Preference (`aa 4b 01 01 02 <pref>`
 /// or `aa 4b 02 <pref>`).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct NotifyH2800BrightnessPref {
+pub struct NotifyBrightnessPref {
     pub pref: u8,
 }
 
-/// Triggers the H2800 One-Tap Adjust ambient calibration fade (`33 4b 03 01`).
+/// Triggers the One-Tap Adjust ambient calibration fade (`33 4b 03 01`).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct TriggerH2800OneTapAdjust {}
+pub struct TriggerOneTapAdjust {}
 
-/// Toggles the H2800 physical button indicator LED (`33 48 <0|1>`).
+/// Toggles the physical button indicator LED (`33 48 <0|1>`).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct SetH2800ButtonIndicator {
+pub struct SetButtonIndicator {
     pub on: bool,
 }
 
-/// Reported H2800 button indicator LED state (`aa 48 <0|1>`).
+/// Reported physical button indicator LED state (`aa 48 <0|1>`).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct NotifyH2800ButtonIndicator {
+pub struct NotifyButtonIndicator {
     pub on: bool,
 }
 
@@ -1304,24 +1346,6 @@ impl H2800RadarConfig {
     pub const DISTANCE_150CM: u8 = 3;
     pub const MIN_DELAY_SECONDS: u16 = 30;
     pub const MAX_DELAY_SECONDS: u16 = 900;
-
-    /// Sensible 24/7 default used only when modifying a radar field in LAN-only
-    /// mode before any `aa 47 01` readback has arrived from AWS IoT.
-    pub fn default_schedule() -> Self {
-        Self {
-            reserved_head: [0; 5],
-            enabled: false,
-            start_hour: 0,
-            start_minute: 0,
-            duration_hours: 23,
-            duration_minutes: 59,
-            days_mask: 0xff,
-            reserved_mid: 0,
-            distance_code: Self::DISTANCE_80CM,
-            delay_seconds: 60,
-            reserved_tail: 0,
-        }
-    }
 
     fn encode_frame(&self, head: u8) -> Vec<u8> {
         let [r3, r4, r5, r6, r7] = self.reserved_head;
@@ -1389,18 +1413,18 @@ pub struct SetH2800RadarConfig(pub H2800RadarConfig);
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NotifyH2800RadarConfig(pub H2800RadarConfig);
 
-/// Query frame for H2800 Power-Off Memory mode (`aa 41 02`).
-pub fn query_h2800_power_memory() -> Base64HexBytes {
+/// Query frame for Power-Off Memory mode (`aa 41 02`).
+pub fn query_power_memory() -> Base64HexBytes {
     Base64HexBytes::with_bytes(vec![0xaa, 0x41, 0x02])
 }
 
-/// Query frame for H2800 Ambient Brightness Preference (`aa 4b 02`).
-pub fn query_h2800_brightness_pref() -> Base64HexBytes {
+/// Query frame for Ambient Brightness Preference (`aa 4b 02`).
+pub fn query_brightness_pref() -> Base64HexBytes {
     Base64HexBytes::with_bytes(vec![0xaa, 0x4b, 0x02])
 }
 
-/// Query frame for H2800 button indicator LED state (`aa 48`).
-pub fn query_h2800_button_indicator() -> Base64HexBytes {
+/// Query frame for physical button indicator LED state (`aa 48`).
+pub fn query_button_indicator() -> Base64HexBytes {
     Base64HexBytes::with_bytes(vec![0xaa, 0x48])
 }
 
@@ -1409,16 +1433,18 @@ pub fn query_h2800_radar_config() -> Base64HexBytes {
     Base64HexBytes::with_bytes(vec![0xaa, 0x47, 0x01])
 }
 
-/// Returns the readback query frame (`aa ...`) to send over AWS IoT when the
-/// H2800 pushes a settings change ACK that omits the new value.
+/// Returns the readback query frame (`aa ...`) to send over AWS IoT when a
+/// hardware settings change notification arrives without the new value.
 ///
-/// When settings are edited in the Govee phone app, the H2800 pushes a
-/// zero-payload ACK (`a3 5e 01 ...` for radar/motion edits, `33 48 00 ...` for
-/// button indicator, `33 41 00 ...` for power-off memory, `33 4b 00 ...` for
-/// ambient brightness preference) without an unsolicited `aa ...` status frame.
-/// Responding with the matching `aa ...` query syncs Home Assistant immediately
-/// and cannot loop because `aa ...` readbacks never emit `a3 5e` or `33 ...`.
-pub fn h2800_change_ack_readback_query(data: &[u8]) -> Option<Base64HexBytes> {
+/// When settings are edited in the Govee phone app, the device pushes a
+/// zero-payload frame (`a3 5e 01 ...` for radar/motion edits, `33 48 00 ...`
+/// for button indicator, `33 41 00 ...` for power-off memory, `33 4b 00 ...`
+/// for ambient brightness preference) without an unsolicited `aa ...` status
+/// frame. Note that `33 48 00 ...` also matches the IoT echo of the bridge's
+/// own "button indicator off" write (`SetButtonIndicator { on: false }`),
+/// which costs one confirming `aa 48` readback and cannot loop because `aa ...`
+/// readbacks never emit `a3 5e` or `33 ...`.
+pub fn settings_change_ack_readback_query(data: &[u8]) -> Option<Base64HexBytes> {
     let Ok(frame): Result<&[u8; 20], _> = data.try_into() else {
         return None;
     };
@@ -1427,13 +1453,13 @@ pub fn h2800_change_ack_readback_query(data: &[u8]) -> Option<Base64HexBytes> {
             Some(query_h2800_radar_config())
         }
         [0x33, 0x48, 0x00, tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
-            Some(query_h2800_button_indicator())
+            Some(query_button_indicator())
         }
         [0x33, 0x41, 0x00, tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
-            Some(query_h2800_power_memory())
+            Some(query_power_memory())
         }
         [0x33, 0x4b, 0x00, tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
-            Some(query_h2800_brightness_pref())
+            Some(query_brightness_pref())
         }
         _ => None,
     }
@@ -1497,16 +1523,16 @@ pub enum GoveeBlePacket {
     SetDevicePower(SetDevicePower),
     SetElementToggle(SetElementToggle),
     NotifyElementState(NotifyElementState),
-    NotifyH2800ZoneState(NotifyH2800ZoneState),
+    NotifyZoneState(NotifyZoneState),
     SetGradientToggle(SetGradientToggle),
     NotifyGradientState(NotifyGradientState),
-    SetH2800PowerMemory(SetH2800PowerMemory),
-    NotifyH2800PowerMemory(NotifyH2800PowerMemory),
-    SetH2800BrightnessPref(SetH2800BrightnessPref),
-    NotifyH2800BrightnessPref(NotifyH2800BrightnessPref),
-    TriggerH2800OneTapAdjust(TriggerH2800OneTapAdjust),
-    SetH2800ButtonIndicator(SetH2800ButtonIndicator),
-    NotifyH2800ButtonIndicator(NotifyH2800ButtonIndicator),
+    SetPowerMemory(SetPowerMemory),
+    NotifyPowerMemory(NotifyPowerMemory),
+    SetBrightnessPref(SetBrightnessPref),
+    NotifyBrightnessPref(NotifyBrightnessPref),
+    TriggerOneTapAdjust(TriggerOneTapAdjust),
+    SetButtonIndicator(SetButtonIndicator),
+    NotifyButtonIndicator(NotifyButtonIndicator),
     SetH2800RadarConfig(SetH2800RadarConfig),
     NotifyH2800RadarConfig(NotifyH2800RadarConfig),
     SetHumidifierNightlight(SetHumidifierNightlightParams),
@@ -1548,6 +1574,16 @@ impl Base64HexBytes {
     pub fn with_bytes(bytes: Vec<u8>) -> Self {
         Self(HexBytes(finish(bytes)))
     }
+}
+
+/// Frames that switch a strip such as the H6104 on and set one colour, for
+/// `ptReal`. It takes colour as a mode, `33 05 02 <r> <g> <b> <tint>`, where a
+/// tint of zero means a colour rather than white. A colour mode on its own may
+/// leave a strip that is off dark, so the power frame goes first.
+pub fn power_on_and_mode_color_frames(r: u8, g: u8, b: u8) -> Vec<String> {
+    let mut frames = Base64HexBytes::with_bytes(vec![0x33, 0x01, 0x01]).base64();
+    frames.extend(Base64HexBytes::with_bytes(vec![0x33, 0x05, 0x02, r, g, b, 0x00]).base64());
+    frames
 }
 
 /// Raw frame that switches an Envisual/DreamView TV backlight (e.g. H6098) into
@@ -1617,37 +1653,42 @@ pub fn build_segment_bitmask(segments: &[u32]) -> anyhow::Result<[u8; 2]> {
     Ok(mask.to_le_bytes())
 }
 
-/// Encode a 20-byte `ptReal` segment RGB frame (`0x33 0x05 0x15 0x01`) for Govee Glide Hexa
-/// (H6061/H6066), placing the 2-byte little-endian segment bitmask at bytes 9..=10.
-pub fn encode_hexa_segment_rgb(
-    segments: &[u32],
-    r: u8,
-    g: u8,
-    b: u8,
-) -> anyhow::Result<Base64HexBytes> {
-    let [mask_lo, mask_hi] = build_segment_bitmask(segments)?;
-    Ok(Base64HexBytes::with_bytes(vec![
-        0x33, 0x05, 0x15, 0x01, r, g, b, 0x00, 0x00, mask_lo, mask_hi,
-    ]))
+/// Byte offset layout for 16-segment `ptReal` RGB frames (`33 05 15 01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentRgbLayout {
+    /// Glide Hexa (H6061/H6066): 2-byte LE segment bitmask at bytes 9..=10.
+    Hexa,
+    /// Common RGBIC layout (hardware-verified on H2800): 2-byte LE segment
+    /// bitmask at bytes 12..=13 (`33 05 15 01 R G B 00*5 mask_lo mask_hi`).
+    Rgbic,
 }
 
-/// Encode a 20-byte `ptReal` segment RGB frame (`0x33 0x05 0x15 0x01`) for Govee Smart Monitor
-/// Light Bar (H2800), placing the 2-byte little-endian segment bitmask at bytes 12..=13.
-pub fn encode_h2800_segment_rgb(
+/// Encode a 20-byte `ptReal` segment RGB frame (`0x33 0x05 0x15 0x01`) using
+/// the bitmask offset for `layout`.
+pub fn encode_segment_rgb(
+    layout: SegmentRgbLayout,
     segments: &[u32],
     r: u8,
     g: u8,
     b: u8,
 ) -> anyhow::Result<Base64HexBytes> {
     let [mask_lo, mask_hi] = build_segment_bitmask(segments)?;
-    Ok(Base64HexBytes::with_bytes(vec![
-        0x33, 0x05, 0x15, 0x01, r, g, b, 0x00, 0x00, 0x00, 0x00, 0x00, mask_lo, mask_hi,
-    ]))
+    let bytes = match layout {
+        SegmentRgbLayout::Hexa => {
+            vec![
+                0x33, 0x05, 0x15, 0x01, r, g, b, 0x00, 0x00, mask_lo, mask_hi,
+            ]
+        }
+        SegmentRgbLayout::Rgbic => vec![
+            0x33, 0x05, 0x15, 0x01, r, g, b, 0x00, 0x00, 0x00, 0x00, 0x00, mask_lo, mask_hi,
+        ],
+    };
+    Ok(Base64HexBytes::with_bytes(bytes))
 }
 
 /// Encode a 20-byte `ptReal` segment brightness frame (`0x33 0x05 0x15 0x02`) for devices using
-/// a 2-byte little-endian segment bitmask at bytes 5..=6 (Glide Hexa H6061/H6066 and H2800).
-pub fn encode_hexa_segment_brightness(
+/// a 2-byte little-endian segment bitmask at bytes 5..=6 (Glide Hexa H6061/H6066 and RGBIC H2800).
+pub fn encode_segment_brightness(
     segments: &[u32],
     brightness: u8,
 ) -> anyhow::Result<Base64HexBytes> {
@@ -1656,6 +1697,165 @@ pub fn encode_hexa_segment_brightness(
     Ok(Base64HexBytes::with_bytes(vec![
         0x33, 0x05, 0x15, 0x02, clamped, mask_lo, mask_hi,
     ]))
+}
+
+/// Largest group count the 3-byte group mask of the H706 family can address.
+pub const GROUP_MASK_MAX_GROUPS: u32 = 24;
+
+/// Build the little-endian group bitmask used by the Govee permanent outdoor
+/// lights (H706A/B/C): bit `n` selects group `n` (0-based). Verified on an
+/// H706B with 18 groups of 5 lights.
+pub fn build_group_mask(groups: &[u32]) -> anyhow::Result<u32> {
+    anyhow::ensure!(!groups.is_empty(), "at least one group index is required");
+    let mut mask = 0u32;
+    for &group in groups {
+        anyhow::ensure!(
+            group < GROUP_MASK_MAX_GROUPS,
+            "group index {group} out of range 0..{GROUP_MASK_MAX_GROUPS}"
+        );
+        mask |= 1 << group;
+    }
+    Ok(mask)
+}
+
+/// Group colour for the H706 family: `33 05 15 01 R G B 00 00 00 00 00 <mask, 4 bytes LE>`.
+pub fn encode_group_rgb(groups: &[u32], r: u8, g: u8, b: u8) -> anyhow::Result<Base64HexBytes> {
+    let mask = build_group_mask(groups)?.to_le_bytes();
+    let mut data = vec![0x33, 0x05, 0x15, 0x01, r, g, b, 0, 0, 0, 0, 0];
+    data.extend_from_slice(&mask);
+    Ok(Base64HexBytes::with_bytes(data))
+}
+
+/// Group brightness for the H706 family: `33 05 15 02 <percent> <mask, 3 bytes LE>`.
+pub fn encode_group_brightness(groups: &[u32], percent: u8) -> anyhow::Result<Base64HexBytes> {
+    let mask = build_group_mask(groups)?.to_le_bytes();
+    Ok(Base64HexBytes::with_bytes(vec![
+        0x33,
+        0x05,
+        0x15,
+        0x02,
+        percent.min(100),
+        mask[0],
+        mask[1],
+        mask[2],
+    ]))
+}
+
+/// RGB white point that the Govee app pairs with a colour temperature.
+/// The two ends are the values the app stores for 2200 K and 6500 K;
+/// values in between are blended linearly.
+pub fn white_point_for_kelvin(kelvin: u32) -> [u8; 3] {
+    const WARM: [u8; 3] = [0xff, 0x98, 0x29];
+    const COOL: [u8; 3] = [0xff, 0xf9, 0xfb];
+    let t = (kelvin.clamp(2200, 6500) - 2200) as f32 / 4300.0;
+    let mut out = [0u8; 3];
+    for i in 0..3 {
+        out[i] = (WARM[i] as f32 + (COOL[i] as f32 - WARM[i] as f32) * t).round() as u8;
+    }
+    out
+}
+
+/// Group colour temperature for the H706 family, using the real white LEDs:
+/// `33 05 15 01 00 00 00 <K hi> <K lo> <white point RGB> <mask, 3 bytes LE>`.
+/// The RGB part must be zero; with `ff ff ff` the strip shows plain RGB white.
+pub fn encode_group_white(groups: &[u32], kelvin: u32) -> anyhow::Result<Base64HexBytes> {
+    let mask = build_group_mask(groups)?.to_le_bytes();
+    let kelvin = kelvin.clamp(2000, 9000) as u16;
+    let [kh, kl] = kelvin.to_be_bytes();
+    let [wr, wg, wb] = white_point_for_kelvin(kelvin as u32);
+    Ok(Base64HexBytes::with_bytes(vec![
+        0x33, 0x05, 0x15, 0x01, 0, 0, 0, kh, kl, wr, wg, wb, mask[0], mask[1], mask[2],
+    ]))
+}
+
+/// A per-light picture ("graffiti" DIY) for strips such as the H706 family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PixelPicture {
+    /// Number of lights on the strip
+    pub light_count: u16,
+    /// Each colour with the 0-based light indices that show it
+    pub colors: Vec<([u8; 3], Vec<u16>)>,
+    /// Colour shown by every light that is not listed
+    pub background: [u8; 3],
+    /// 0 = still; larger values make the picture run along the strip
+    pub speed: u8,
+    /// Picture brightness, 0-100
+    pub brightness: u8,
+}
+
+/// Encode a [`PixelPicture`] as the frames the Govee app sends:
+/// an `a3` multi-packet of type 3 carrying
+/// `09 <speed> <brightness> <bg R G B> <n colours> (<n> R G B <index>...)...`,
+/// then the activation frame `33 05 0a 52 00 03`.
+///
+/// Every light is listed (unlisted ones as black, which shows the background),
+/// because the strip ignores a picture that fits in one frame.
+pub fn encode_pixel_picture(picture: &PixelPicture) -> anyhow::Result<Base64HexBytes> {
+    anyhow::ensure!(
+        picture.light_count > 0 && picture.light_count <= 256,
+        "light count {} is out of range 1..=256",
+        picture.light_count
+    );
+    let mut used = vec![false; picture.light_count as usize];
+    let mut groups: Vec<([u8; 3], Vec<u8>)> = vec![];
+    for (color, lights) in &picture.colors {
+        let mut indices = vec![];
+        for &light in lights {
+            anyhow::ensure!(
+                light < picture.light_count,
+                "light index {light} is out of range 0..{}",
+                picture.light_count
+            );
+            if !used[light as usize] {
+                used[light as usize] = true;
+                indices.push(light as u8);
+            }
+        }
+        if !indices.is_empty() {
+            groups.push((*color, indices));
+        }
+    }
+    let rest: Vec<u8> = (0..picture.light_count)
+        .filter(|&i| !used[i as usize])
+        .map(|i| i as u8)
+        .collect();
+    if !rest.is_empty() {
+        groups.push(([0, 0, 0], rest));
+    }
+    anyhow::ensure!(groups.len() <= 255, "too many colours in one picture");
+
+    let [br, bg, bb] = picture.background;
+    let mut body = vec![0x09, picture.speed, picture.brightness.min(100), br, bg, bb];
+    body.push(groups.len() as u8);
+    for (color, indices) in &groups {
+        anyhow::ensure!(indices.len() <= 255, "too many lights for one colour");
+        body.push(indices.len() as u8);
+        body.extend_from_slice(color);
+        body.extend_from_slice(indices);
+    }
+
+    // a3 framing: header `a3 00 01 <frame count> 03`, then `a3 <n>`, last `a3 ff`.
+    let mut stream = vec![0xa3, 0x00, 0x01, 0x00, 0x03];
+    let mut frame_index = 0u8;
+    let mut last_index_pos = 1;
+    for byte in body {
+        if stream.len() % 19 == 0 {
+            frame_index = frame_index.checked_add(1).context("picture is too long")?;
+            stream.push(0xa3);
+            last_index_pos = stream.len();
+            stream.push(frame_index);
+        }
+        stream.push(byte);
+    }
+    stream[last_index_pos] = 0xff;
+    stream[3] = frame_index + 1;
+
+    let mut frames = vec![];
+    for chunk in stream.chunks(19) {
+        frames.extend(finish(chunk.to_vec()));
+    }
+    frames.extend(finish(vec![0x33, 0x05, 0x0a, 0x52, 0x00, 0x03]));
+    Ok(Base64HexBytes(HexBytes(frames)))
 }
 
 impl DecodePacketParam for bool {
@@ -1687,6 +1887,75 @@ impl GoveeBlePacket {}
 
 #[cfg(test)]
 mod test {
+    fn hex_of(bytes: &Base64HexBytes) -> String {
+        bytes.0 .0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Frames verified on an H706B on 2026-11-30 (warm and cool group white).
+    #[test]
+    fn h706_group_white_matches_hardware_frames() {
+        assert_eq!(
+            hex_of(&encode_group_white(&[0], 2200).unwrap()),
+            "330515010000000898ff982901000000000000fd"
+        );
+        assert_eq!(
+            hex_of(&encode_group_white(&[1], 6500).unwrap()),
+            "330515010000001964fff9fb02000000000000a0"
+        );
+    }
+
+    #[test]
+    fn h706_group_rgb_matches_hardware_frame() {
+        let groups: Vec<u32> = (0..15).collect();
+        assert_eq!(
+            hex_of(&encode_group_rgb(&groups, 0, 0xff, 0).unwrap()),
+            "3305150100ff000000000000ff7f00000000005d"
+        );
+    }
+
+    #[test]
+    fn h706_group_mask_rejects_out_of_range() {
+        assert!(build_group_mask(&[24]).is_err());
+        assert!(build_group_mask(&[]).is_err());
+        assert_eq!(build_group_mask(&[0, 17]).unwrap(), 0x2_0001);
+    }
+
+    #[test]
+    fn white_point_ends_match_the_app() {
+        assert_eq!(white_point_for_kelvin(2200), [0xff, 0x98, 0x29]);
+        assert_eq!(white_point_for_kelvin(6500), [0xff, 0xf9, 0xfb]);
+        assert_eq!(white_point_for_kelvin(1000), [0xff, 0x98, 0x29]);
+    }
+
+    /// The frames the HA test tool sent on 2026-11-30: lights 0 and 2 purple,
+    /// everything else black, still, full brightness, near-black background.
+    #[test]
+    fn h706_pixel_picture_matches_hardware_frames() {
+        let picture = PixelPicture {
+            light_count: 90,
+            colors: vec![([0xff, 0x00, 0xff], vec![0, 2])],
+            background: [1, 1, 1],
+            speed: 0,
+            brightness: 100,
+        };
+        assert_eq!(
+            hex_of(&encode_pixel_picture(&picture).unwrap()),
+            "a3000107030900640101010202ff00ff00025890a30100000001030405060708090a0b0c0d0e0fa0a302101112131415161718191a1b1c1d1e1f2081a3032122232425262728292a2b2c2d2e2f303181a30432333435363738393a3b3c3d3e3f404142e5a305434445464748494a4b4c4d4e4f50515253e5a3ff54555657585900000000000000000000005d33050a520003000000000000000000000000006d"
+        );
+    }
+
+    #[test]
+    fn pixel_picture_rejects_bad_indices() {
+        let picture = PixelPicture {
+            light_count: 10,
+            colors: vec![([1, 2, 3], vec![10])],
+            background: [0, 0, 0],
+            speed: 0,
+            brightness: 100,
+        };
+        assert!(encode_pixel_picture(&picture).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -1745,6 +2014,36 @@ mod test {
                 background: false,
             })
         );
+    }
+
+    /// fleshinachair/govee2mqtt-revived#16: the status frames are the ones an
+    /// H1250 reported while its ring was switched in the Govee app
+    #[test]
+    fn h1250_uses_the_h1270_element_packets() {
+        for element in [0, 1] {
+            for on in [false, true] {
+                let command = SetElementToggle { element, on };
+                assert_eq!(
+                    Base64HexBytes::encode_for_sku("H1250", &command)
+                        .unwrap()
+                        .base64(),
+                    Base64HexBytes::encode_for_sku("H1270", &command)
+                        .unwrap()
+                        .base64()
+                );
+            }
+        }
+
+        for background in [false, true] {
+            assert_eq!(
+                Base64HexBytes::with_bytes(vec![0xaa, 0x30, 0x01, u8::from(background)])
+                    .decode_for_sku("H1250"),
+                GoveeBlePacket::NotifyElementState(NotifyElementState {
+                    main: true,
+                    background,
+                })
+            );
+        }
     }
 
     #[test]
@@ -2490,157 +2789,157 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
         // H6061 ptReal vectors (0-based segment indices)
         // Panel 1 (seg 0) Red
         assert_eq!(
-            encode_hexa_segment_rgb(&[0], 255, 0, 0).unwrap().base64(),
+            encode_segment_rgb(SegmentRgbLayout::Hexa, &[0], 255, 0, 0)
+                .unwrap()
+                .base64(),
             vec!["MwUVAf8AAAAAAQAAAAAAAAAAANw="]
         );
         // Panel 4 (seg 3) Yellow
         assert_eq!(
-            encode_hexa_segment_rgb(&[3], 255, 255, 0).unwrap().base64(),
+            encode_segment_rgb(SegmentRgbLayout::Hexa, &[3], 255, 255, 0)
+                .unwrap()
+                .base64(),
             vec!["MwUVAf//AAAACAAAAAAAAAAAACo="]
         );
         // Panel 5 (seg 4) Cyan
         assert_eq!(
-            encode_hexa_segment_rgb(&[4], 0, 255, 255).unwrap().base64(),
+            encode_segment_rgb(SegmentRgbLayout::Hexa, &[4], 0, 255, 255)
+                .unwrap()
+                .base64(),
             vec!["MwUVAQD//wAAEAAAAAAAAAAAADI="]
         );
         // Panel 6 (seg 5) Magenta
         assert_eq!(
-            encode_hexa_segment_rgb(&[5], 255, 0, 255).unwrap().base64(),
+            encode_segment_rgb(SegmentRgbLayout::Hexa, &[5], 255, 0, 255)
+                .unwrap()
+                .base64(),
             vec!["MwUVAf8A/wAAIAAAAAAAAAAAAAI="]
         );
         // Panel 6 (seg 5) Off rgb=(0,0,0)
         assert_eq!(
-            encode_hexa_segment_rgb(&[5], 0, 0, 0).unwrap().base64(),
+            encode_segment_rgb(SegmentRgbLayout::Hexa, &[5], 0, 0, 0)
+                .unwrap()
+                .base64(),
             vec!["MwUVAQAAAAAAIAAAAAAAAAAAAAI="]
         );
         // Panel 9 (seg 8) Red (high bitmask byte 10 = 0x01)
         assert_eq!(
-            encode_hexa_segment_rgb(&[8], 255, 0, 0).unwrap().base64(),
+            encode_segment_rgb(SegmentRgbLayout::Hexa, &[8], 255, 0, 0)
+                .unwrap()
+                .base64(),
             vec!["MwUVAf8AAAAAAAEAAAAAAAAAANw="]
         );
         // Panel 10 (seg 9) Blue (high bitmask byte 10 = 0x02)
         assert_eq!(
-            encode_hexa_segment_rgb(&[9], 0, 0, 255).unwrap().base64(),
+            encode_segment_rgb(SegmentRgbLayout::Hexa, &[9], 0, 0, 255)
+                .unwrap()
+                .base64(),
             vec!["MwUVAQAA/wAAAAIAAAAAAAAAAN8="]
         );
     }
 
     #[test]
-    fn hexa_segment_brightness_vectors() {
+    fn rgbic_segment_rgb_vectors() {
+        // Hardware-verified on H2800 (2-byte LE segment bitmask at bytes 12..=13)
+        // Seg 0 (bit 0 -> 01 00) #123456: checksum = 33^05^15^01^12^34^56^01 = 53
+        assert_eq!(
+            encode_segment_rgb(SegmentRgbLayout::Rgbic, &[0], 0x12, 0x34, 0x56)
+                .unwrap()
+                .0
+                 .0,
+            vec![
+                0x33, 0x05, 0x15, 0x01, 0x12, 0x34, 0x56, 0, 0, 0, 0, 0, 0x01, 0x00, 0, 0, 0, 0, 0,
+                0x53
+            ]
+        );
+        // Seg 15 (bit 15 -> 00 80) Red (ff 00 00): checksum = 33^05^15^01^ff^80 = 5d
+        assert_eq!(
+            encode_segment_rgb(SegmentRgbLayout::Rgbic, &[15], 0xff, 0x00, 0x00)
+                .unwrap()
+                .0
+                 .0,
+            vec![
+                0x33, 0x05, 0x15, 0x01, 0xff, 0x00, 0x00, 0, 0, 0, 0, 0, 0x00, 0x80, 0, 0, 0, 0, 0,
+                0x5d
+            ]
+        );
+        assert!(encode_segment_rgb(SegmentRgbLayout::Rgbic, &[], 255, 0, 0).is_err());
+        assert!(encode_segment_rgb(SegmentRgbLayout::Rgbic, &[16], 255, 0, 0).is_err());
+    }
+
+    #[test]
+    fn segment_brightness_vectors() {
         // Panel 1 (seg 0) 100%
         assert_eq!(
-            encode_hexa_segment_brightness(&[0], 100).unwrap().base64(),
+            encode_segment_brightness(&[0], 100).unwrap().base64(),
             vec!["MwUVAmQBAAAAAAAAAAAAAAAAAEQ="]
         );
         // Panels 4,5,6 (segs 3,4,5) 100%
         assert_eq!(
-            encode_hexa_segment_brightness(&[3, 4, 5], 100)
-                .unwrap()
-                .base64(),
+            encode_segment_brightness(&[3, 4, 5], 100).unwrap().base64(),
             vec!["MwUVAmQ4AAAAAAAAAAAAAAAAAH0="]
         );
         // Panels 9,10 (segs 8,9) 100%
         assert_eq!(
-            encode_hexa_segment_brightness(&[8, 9], 100)
-                .unwrap()
-                .base64(),
+            encode_segment_brightness(&[8, 9], 100).unwrap().base64(),
             vec!["MwUVAmQAAwAAAAAAAAAAAAAAAEY="]
         );
         // Panel 4 (seg 3) 10%
         assert_eq!(
-            encode_hexa_segment_brightness(&[3], 10).unwrap().base64(),
+            encode_segment_brightness(&[3], 10).unwrap().base64(),
             vec!["MwUVAgoIAAAAAAAAAAAAAAAAACM="]
         );
         // Panel 5 (seg 4) 0%
         assert_eq!(
-            encode_hexa_segment_brightness(&[4], 0).unwrap().base64(),
+            encode_segment_brightness(&[4], 0).unwrap().base64(),
             vec!["MwUVAgAQAAAAAAAAAAAAAAAAADE="]
         );
         // Clamping > 100 to 100
         assert_eq!(
-            encode_hexa_segment_brightness(&[0], 250).unwrap().base64(),
+            encode_segment_brightness(&[0], 250).unwrap().base64(),
             vec!["MwUVAmQBAAAAAAAAAAAAAAAAAEQ="]
         );
     }
 
     #[test]
     fn hexa_segment_validation() {
-        assert!(encode_hexa_segment_rgb(&[], 255, 0, 0).is_err());
-        assert!(encode_hexa_segment_rgb(&[16], 255, 0, 0).is_err());
-        assert!(encode_hexa_segment_brightness(&[], 100).is_err());
-        assert!(encode_hexa_segment_brightness(&[16], 100).is_err());
-    }
-
-    #[test]
-    fn h2800_segment_rgb_and_brightness_vectors() {
-        // Hardware-verified H2800 ptReal frames (bitmask at bytes 12..=13 for RGB,
-        // bytes 5..=6 for brightness).
-        let seg0 = encode_h2800_segment_rgb(&[0], 0x12, 0x34, 0x56).unwrap();
-        assert_eq!(
-            seg0.0 .0,
-            vec![
-                0x33, 0x05, 0x15, 0x01, 0x12, 0x34, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x53,
-            ]
-        );
-
-        let seg8 = encode_h2800_segment_rgb(&[8], 0xff, 0x00, 0x00).unwrap();
-        assert_eq!(
-            seg8.0 .0,
-            vec![
-                0x33, 0x05, 0x15, 0x01, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0xdc,
-            ]
-        );
-
-        let all_black = encode_h2800_segment_rgb(&(0..16).collect::<Vec<_>>(), 0, 0, 0).unwrap();
-        assert_eq!(
-            all_black.0 .0,
-            vec![
-                0x33, 0x05, 0x15, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x22,
-            ]
-        );
-
-        let seg0_bri = encode_hexa_segment_brightness(&[0], 42).unwrap();
-        assert_eq!(
-            seg0_bri.0 .0,
-            vec![
-                0x33, 0x05, 0x15, 0x02, 0x2a, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x0a,
-            ]
-        );
-
-        assert!(encode_h2800_segment_rgb(&[], 255, 0, 0).is_err());
-        assert!(encode_h2800_segment_rgb(&[16], 255, 0, 0).is_err());
+        assert!(encode_segment_rgb(SegmentRgbLayout::Hexa, &[], 255, 0, 0).is_err());
+        assert!(encode_segment_rgb(SegmentRgbLayout::Hexa, &[16], 255, 0, 0).is_err());
+        assert!(encode_segment_brightness(&[], 100).is_err());
+        assert!(encode_segment_brightness(&[16], 100).is_err());
     }
 
     #[test]
     fn h2800_zone_and_gradient_packets_match_captures() {
-        // Write zone toggles: 33 36 <0|1|2> <0|1>
-        let encode_zone = |element, on| {
-            Base64HexBytes::encode_for_sku("H2800", &SetElementToggle { element, on })
-                .unwrap()
-                .0
-                 .0
+        let encode_zone = |zone: ZoneToggle, on| {
+            Base64HexBytes::encode_for_sku(
+                "H2800",
+                &SetElementToggle {
+                    element: zone.element_index(),
+                    on,
+                },
+            )
+            .unwrap()
+            .0
+             .0
         };
         assert_eq!(
-            encode_zone(0, true),
+            encode_zone(ZoneToggle::Ambient, true),
             vec![0x33, 0x36, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04]
         );
         assert_eq!(
-            encode_zone(1, false),
-            vec![0x33, 0x36, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04]
+            encode_zone(ZoneToggle::WallWash, true),
+            vec![0x33, 0x36, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05]
         );
         assert_eq!(
-            encode_zone(2, true),
-            vec![0x33, 0x36, 0x02, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x06]
+            encode_zone(ZoneToggle::Desk, false),
+            vec![0x33, 0x36, 0x02, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07]
         );
 
-        // Captured H2800 IoT status frames: aa 36 <ambient> <wall_wash> <desk>
+        // Captured H2800 `aa 36` zone status frames
         assert_eq!(
             decode_base64("H2800", "qjYBAQEAAAAAAAAAAAAAAAAAAJ0="),
-            GoveeBlePacket::NotifyH2800ZoneState(NotifyH2800ZoneState {
+            GoveeBlePacket::NotifyZoneState(NotifyZoneState {
                 ambient: true,
                 wall_wash: true,
                 desk: true,
@@ -2648,7 +2947,7 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
         );
         assert_eq!(
             decode_base64("H2800", "qjYBAAEAAAAAAAAAAAAAAAAAAJw="),
-            GoveeBlePacket::NotifyH2800ZoneState(NotifyH2800ZoneState {
+            GoveeBlePacket::NotifyZoneState(NotifyZoneState {
                 ambient: true,
                 wall_wash: false,
                 desk: true,
@@ -2656,14 +2955,14 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
         );
         assert_eq!(
             decode_base64("H2800", "qjYBAAAAAAAAAAAAAAAAAAAAAJ0="),
-            GoveeBlePacket::NotifyH2800ZoneState(NotifyH2800ZoneState {
+            GoveeBlePacket::NotifyZoneState(NotifyZoneState {
                 ambient: true,
                 wall_wash: false,
                 desk: false,
             })
         );
 
-        // Write gradient toggle: 33 a3 <0|1>
+        // Gradient write (`33 a3 <on>`) and status (`aa 05 15 <on> <kelvin>` / `aa a3 <on>`)
         let grad_on = Base64HexBytes::encode_for_sku("H2800", &SetGradientToggle { on: true })
             .unwrap()
             .0
@@ -2672,18 +2971,15 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             grad_on,
             vec![0x33, 0xa3, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x91]
         );
-
         // Captured H2800 gradient status with non-zero Kelvin bytes (0x0bb8 = 3000K)
         assert_eq!(
             decode_base64("H2800", "qgUVAQu4AAAAAAAAAAAAAAAAAAg="),
             GoveeBlePacket::NotifyGradientState(NotifyGradientState { on: true })
         );
-        // And with zero Kelvin bytes (RGB mode)
         assert_eq!(
             Base64HexBytes::with_bytes(vec![0xaa, 0x05, 0x15, 0x00]).decode_for_sku("H2800"),
             GoveeBlePacket::NotifyGradientState(NotifyGradientState { on: false })
         );
-        // Direct gradient readback `aa a3 <0|1>`
         assert_eq!(
             Base64HexBytes::with_bytes(vec![0xaa, 0xa3, 0x01]).decode_for_sku("H2800"),
             GoveeBlePacket::NotifyGradientState(NotifyGradientState { on: true })
@@ -2692,14 +2988,13 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             Base64HexBytes::with_bytes(vec![0xaa, 0xa3, 0x00]).decode_for_sku("H2800"),
             GoveeBlePacket::NotifyGradientState(NotifyGradientState { on: false })
         );
-        // Malformed / unrelated `aa 05 15` frames (invalid boolean, non-zero tail
-        // past the Kelvin field, or truncated length) must fall back to Generic.
+        // Reject invalid gradient flags, non-zero tail bytes, or truncated slices.
         assert!(matches!(
             Base64HexBytes::with_bytes(vec![0xaa, 0x05, 0x15, 0x02]).decode_for_sku("H2800"),
             GoveeBlePacket::Generic(_)
         ));
         assert!(matches!(
-            Base64HexBytes::with_bytes(vec![0xaa, 0x05, 0x15, 0x01, 0x0b, 0xb8, 0x01])
+            Base64HexBytes::with_bytes(vec![0xaa, 0x05, 0x15, 0x01, 0, 0, 1])
                 .decode_for_sku("H2800"),
             GoveeBlePacket::Generic(_)
         ));
@@ -2708,7 +3003,7 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             GoveeBlePacket::Generic(_)
         ));
 
-        // H1270 remains isolated on 0x30
+        // H1270 must still resolve its 0x30 codec rather than H2800's 0x36 codec.
         assert_eq!(
             Base64HexBytes::encode_for_sku(
                 "H1270",
@@ -2726,7 +3021,7 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
     #[test]
     fn h2800_power_memory_and_ambient_calibration_packets_match_captures() {
         // Power-Off Memory write & captured status decode (mode 2 = stay off)
-        let mem_write = Base64HexBytes::encode_for_sku("H2800", &SetH2800PowerMemory { mode: 2 })
+        let mem_write = Base64HexBytes::encode_for_sku("H2800", &SetPowerMemory { mode: 2 })
             .unwrap()
             .0
              .0;
@@ -2736,26 +3031,25 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
         );
         assert_eq!(
             decode_base64("H2800", "qkECAgAAAAAAAAAAAAAAAAAAAOs="),
-            GoveeBlePacket::NotifyH2800PowerMemory(NotifyH2800PowerMemory { mode: 2 })
+            GoveeBlePacket::NotifyPowerMemory(NotifyPowerMemory { mode: 2 })
         );
 
         // Ambient Brightness Preference write & both captured status forms
-        let pref_write =
-            Base64HexBytes::encode_for_sku("H2800", &SetH2800BrightnessPref { pref: 50 })
-                .unwrap()
-                .0
-                 .0;
+        let pref_write = Base64HexBytes::encode_for_sku("H2800", &SetBrightnessPref { pref: 50 })
+            .unwrap()
+            .0
+             .0;
         assert_eq!(
             pref_write,
             vec![0x33, 0x4b, 0x02, 0x32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x48]
         );
         assert_eq!(
             decode_base64("H2800", "qksBAQIBAAAAAAAAAAAAAAAAAOI="),
-            GoveeBlePacket::NotifyH2800BrightnessPref(NotifyH2800BrightnessPref { pref: 1 })
+            GoveeBlePacket::NotifyBrightnessPref(NotifyBrightnessPref { pref: 1 })
         );
         assert_eq!(
             decode_base64("H2800", "qksCAQAAAAAAAAAAAAAAAAAAAOI="),
-            GoveeBlePacket::NotifyH2800BrightnessPref(NotifyH2800BrightnessPref { pref: 1 })
+            GoveeBlePacket::NotifyBrightnessPref(NotifyBrightnessPref { pref: 1 })
         );
         // Reject wrong byte 3, out-of-range preference (0 or >100), non-zero tail, or truncated slice.
         assert!(matches!(
@@ -2782,7 +3076,7 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
         ));
 
         // One-Tap Adjust trigger: 33 4b 03 01 ... 7a
-        let onetap = Base64HexBytes::encode_for_sku("H2800", &TriggerH2800OneTapAdjust {})
+        let onetap = Base64HexBytes::encode_for_sku("H2800", &TriggerOneTapAdjust {})
             .unwrap()
             .0
              .0;
@@ -2790,12 +3084,16 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             onetap,
             vec![0x33, 0x4b, 0x03, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7a]
         );
+        assert_eq!(
+            Base64HexBytes(HexBytes(onetap)).decode_for_sku("H2800"),
+            GoveeBlePacket::TriggerOneTapAdjust(TriggerOneTapAdjust {})
+        );
     }
 
     #[test]
     fn h2800_button_indicator_and_radar_packets_match_captures() {
         // Button Indicator write & captured IoT status
-        let led_on = Base64HexBytes::encode_for_sku("H2800", &SetH2800ButtonIndicator { on: true })
+        let led_on = Base64HexBytes::encode_for_sku("H2800", &SetButtonIndicator { on: true })
             .unwrap()
             .0
              .0;
@@ -2805,7 +3103,7 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
         );
         assert_eq!(
             decode_base64("H2800", "qkgBAAAAAAAAAAAAAAAAAAAAAOM="),
-            GoveeBlePacket::NotifyH2800ButtonIndicator(NotifyH2800ButtonIndicator { on: true })
+            GoveeBlePacket::NotifyButtonIndicator(NotifyButtonIndicator { on: true })
         );
 
         // Captured H2800 radar config readbacks (enabled=1 and enabled=0, 30s delay, 80cm)
@@ -2913,42 +3211,44 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             GoveeBlePacket::Generic(_)
         ));
 
-        // Phone-app settings change ACKs map to their readback queries, while
+        // Settings change notifications map to their readback queries, while
         // `aa ...` readback replies never trigger another query (no loop).
         let radar_ack = [
             0xa3, 0x5e, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfc,
         ];
         assert_eq!(
-            h2800_change_ack_readback_query(&radar_ack).map(|q| q.base64()),
+            settings_change_ack_readback_query(&radar_ack).map(|q| q.base64()),
             Some(query_h2800_radar_config().base64())
         );
         assert_eq!(
-            h2800_change_ack_readback_query(
+            settings_change_ack_readback_query(
                 Base64HexBytes::with_bytes(vec![0x33, 0x48, 0x00]).as_bytes()
             )
             .map(|q| q.base64()),
-            Some(query_h2800_button_indicator().base64())
+            Some(query_button_indicator().base64())
         );
         assert_eq!(
-            h2800_change_ack_readback_query(
+            settings_change_ack_readback_query(
                 Base64HexBytes::with_bytes(vec![0x33, 0x41, 0x00]).as_bytes()
             )
             .map(|q| q.base64()),
-            Some(query_h2800_power_memory().base64())
+            Some(query_power_memory().base64())
         );
         assert_eq!(
-            h2800_change_ack_readback_query(
+            settings_change_ack_readback_query(
                 Base64HexBytes::with_bytes(vec![0x33, 0x4b, 0x00]).as_bytes()
             )
             .map(|q| q.base64()),
-            Some(query_h2800_brightness_pref().base64())
+            Some(query_brightness_pref().base64())
         );
         // Non-zero payloads, `aa ...` readbacks, and short frames must return None.
-        assert!(h2800_change_ack_readback_query(
+        assert!(settings_change_ack_readback_query(
             Base64HexBytes::with_bytes(vec![0x33, 0x48, 0x01]).as_bytes()
         )
         .is_none());
-        assert!(h2800_change_ack_readback_query(query_h2800_radar_config().as_bytes()).is_none());
-        assert!(h2800_change_ack_readback_query(&[0xa3, 0x5e, 0x01]).is_none());
+        assert!(
+            settings_change_ack_readback_query(query_h2800_radar_config().as_bytes()).is_none()
+        );
+        assert!(settings_change_ack_readback_query(&[0xa3, 0x5e, 0x01]).is_none());
     }
 }

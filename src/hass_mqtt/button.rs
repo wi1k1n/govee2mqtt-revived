@@ -191,7 +191,7 @@ impl ButtonConfig {
         })
     }
 
-    pub fn h2800_onetap_adjust_for_device(device: &ServiceDevice) -> anyhow::Result<Self> {
+    pub fn onetap_adjust_for_device(device: &ServiceDevice) -> anyhow::Result<Self> {
         let id = topic_safe_id(device);
         let unique_id = format!("gv2mqtt-{id}-onetap-adjust");
         let command_topic = instantiate_route(ONETAP_ADJUST_ROUTE, &[("id", &id)])?;
@@ -218,14 +218,14 @@ impl EntityInstance for ButtonConfig {
         publish_entity_config("button", state, client, &self.base, self).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.base.unique_id
+    }
+
     async fn notify_state(&self, _client: &HassClient) -> anyhow::Result<()> {
         // Buttons have no state
         Ok(())
-    }
-
-    #[cfg(test)]
-    fn unique_id(&self) -> Option<&str> {
-        Some(&self.base.unique_id)
     }
 }
 

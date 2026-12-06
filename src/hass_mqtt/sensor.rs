@@ -67,6 +67,11 @@ impl EntityInstance for GlobalFixedDiagnostic {
         self.sensor.publish(state, client).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.notify_state(client, &self.value).await
     }
@@ -310,6 +315,11 @@ impl EntityInstance for CapabilitySensor {
         self.sensor.publish(state, client).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         let Some(device) = self.state.device_by_id(&self.device_id).await else {
             log::warn!(
@@ -518,6 +528,11 @@ impl EntityInstance for EnergyMonitoringSensor {
         self.sensor.publish(state, client).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         let Some(device) = self.state.device_by_id(&self.device_id).await else {
             log::warn!(
@@ -596,6 +611,11 @@ impl EntityInstance for BatterySensor {
         self.sensor.publish(state, client).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         let level = self
             .state
@@ -668,6 +688,11 @@ fn status_summary(state: Option<&DeviceState>, now: DateTime<Utc>) -> String {
 impl EntityInstance for DeviceStatusDiagnostic {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await
+    }
+
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -764,6 +789,11 @@ impl EntityInstance for SceneInfoSensor {
         }
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -904,6 +934,11 @@ impl EntityInstance for KettlePlacedOnBase {
         self.sensor.publish(state, client).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         let Some(device) = self.state.device_by_id(&self.device_id).await else {
             log::warn!(
@@ -963,6 +998,11 @@ impl KettleHeatingState {
 impl EntityInstance for KettleHeatingState {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await
+    }
+
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -1025,6 +1065,11 @@ impl KettleKeepWarmRemaining {
 impl EntityInstance for KettleKeepWarmRemaining {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await
+    }
+
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {

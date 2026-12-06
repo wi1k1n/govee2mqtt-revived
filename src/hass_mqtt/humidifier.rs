@@ -160,6 +160,11 @@ impl EntityInstance for Humidifier {
         .await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.humidifier.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         let Some(device) = self.state.device_by_id(&self.device_id).await else {
             log::warn!(

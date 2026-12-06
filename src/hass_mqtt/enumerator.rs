@@ -8,12 +8,12 @@ use crate::hass_mqtt::humidifier::Humidifier;
 use crate::hass_mqtt::instance::EntityList;
 use crate::hass_mqtt::light::DeviceLight;
 use crate::hass_mqtt::number::{
-    has_adjustable_range, H2800BrightnessPrefNumber, H2800MotionTimeoutNumber,
-    MusicSensitivityNumber, WorkModeNumber,
+    has_adjustable_range, BrightnessPrefNumber, MotionTimeoutNumber, MusicSensitivityNumber,
+    WorkModeNumber,
 };
 use crate::hass_mqtt::scene::SceneConfig;
 use crate::hass_mqtt::select::{
-    H2800MotionDistanceSelect, H2800PowerMemorySelect, SceneModeSelect, WorkModeSelect,
+    MotionDistanceSelect, PowerMemorySelect, SceneModeSelect, WorkModeSelect,
 };
 use crate::hass_mqtt::sensor::{
     BatterySensor, CapabilitySensor, DeviceStatusDiagnostic, EnergyMonitoringSensor,
@@ -198,10 +198,7 @@ pub async fn enumerate_entities_for_device(
     }
 
     // The readings only arrive via IoT
-    let iot_reachable = d
-        .undoc_device_info
-        .as_ref()
-        .is_some_and(|info| info.entry.device_topic().is_ok());
+    let iot_reachable = d.has_iot_topic();
     if d.supports_energy_monitoring() && iot_reachable {
         for reading in &ENERGY_MONITORING_READINGS {
             entities.add(EnergyMonitoringSensor::new(d, state, reading));
@@ -249,39 +246,31 @@ pub async fn enumerate_entities_for_device(
         entities.add(CapabilitySwitch::video_mode(d, state).await?);
     }
 
-    // H2800 zone/gradient synthetic toggles and ptReal-only hardware settings
-    // require either LAN or AWS IoT transport. In Platform-only mode the
-    // Platform API already advertises the supported toggles below, and the
-    // ptReal-only config entities would fail on every write.
-    if d.supports_h2800_hardware_settings() && (d.lan_device.is_some() || iot_reachable) {
-        for instance in [
-            "ambientLightToggle",
-            "wallWashingLightToggle",
-            "deskLightToggle",
-            "gradientToggle",
-        ] {
-            let advertised = d.http_device_info.as_ref().is_some_and(|info| {
-                info.capabilities.iter().any(|cap| {
-                    matches!(
-                        cap.kind,
-                        DeviceCapabilityKind::Toggle | DeviceCapabilityKind::OnOff
-                    ) && cap.instance == instance
-                })
-            });
-            if !advertised {
-                entities.add(
-                    CapabilitySwitch::new(d, state, &DeviceCapability::synthetic_toggle(instance))
-                        .await?,
-                );
-            }
+    // Fixtures with LAN/IoT zone and gradient toggles expose synthetic
+    // switches when LAN or IoT control is enabled (omitting any already
+    // advertised by the Platform API).
+    if d.supports_zone_toggles()
+        && (d.lan_device.is_some() || (iot_reachable && d.iot_api_supported()))
+    {
+        for switch in CapabilitySwitch::unadvertised_zone_and_gradient_toggles(d, state).await? {
+            entities.add(switch);
         }
-        entities.add(H2800PowerMemorySelect::new(d, state)?);
-        entities.add(H2800BrightnessPrefNumber::new(d, state)?);
-        entities.add(ButtonConfig::h2800_onetap_adjust_for_device(d)?);
-        entities.add(CapabilitySwitch::h2800_button_indicator(d, state).await?);
-        entities.add(CapabilitySwitch::h2800_motion_mode(d, state).await?);
-        entities.add(H2800MotionDistanceSelect::new(d, state)?);
-        entities.add(H2800MotionTimeoutNumber::new(d, state)?);
+    }
+
+    // Hardware settings require LAN or AWS IoT transport (Platform-only mode
+    // cannot write `ptReal` registers). Motion/radar settings additionally
+    // require an AWS IoT topic so the full `aa 47 01` frame (user schedule and
+    // unit-specific opaque bytes) can be read back before any write.
+    if d.supports_hardware_settings() && (d.lan_device.is_some() || iot_reachable) {
+        entities.add(PowerMemorySelect::new(d, state)?);
+        entities.add(BrightnessPrefNumber::new(d, state)?);
+        entities.add(ButtonConfig::onetap_adjust_for_device(d)?);
+        entities.add(CapabilitySwitch::button_indicator(d, state).await?);
+        if iot_reachable {
+            entities.add(CapabilitySwitch::motion_mode(d, state).await?);
+            entities.add(MotionDistanceSelect::new(d, state)?);
+            entities.add(MotionTimeoutNumber::new(d, state)?);
+        }
     }
 
     if let Some(info) = &d.http_device_info {
@@ -796,37 +785,36 @@ mod test {
         assert_eq!(lan_only.get_color_temperature_range(), Some((2700, 6500)));
 
         let id = crate::service::hass::topic_safe_id(&lan_only);
-        let h2800_config_ids: Vec<String> = [
+        let zone_and_gradient_ids: Vec<String> = crate::ble::ZoneToggle::ALL
+            .iter()
+            .map(|zone| zone.instance())
+            .chain(std::iter::once(crate::ble::GRADIENT_TOGGLE_INSTANCE))
+            .map(|suffix| format!("gv2mqtt-{id}-{suffix}"))
+            .collect();
+        let lan_safe_config_ids: Vec<String> = [
             "power-memory",
             "brightness-pref",
             "onetap-adjust",
             "buttonIndicator",
-            "motionMode",
-            "motion-distance",
-            "motion-timeout",
         ]
         .iter()
         .map(|suffix| format!("gv2mqtt-{id}-{suffix}"))
         .collect();
-        let h2800_toggle_ids: Vec<String> = [
-            "ambientLightToggle",
-            "wallWashingLightToggle",
-            "deskLightToggle",
-            "gradientToggle",
-        ]
-        .iter()
-        .map(|suffix| format!("gv2mqtt-{id}-{suffix}"))
-        .collect();
+        let radar_config_ids: Vec<String> = ["motionMode", "motion-distance", "motion-timeout"]
+            .iter()
+            .map(|suffix| format!("gv2mqtt-{id}-{suffix}"))
+            .collect();
 
         let lan_entities = enumerate_for_device(&lan_only).await;
         // 1 status + 1 request-platform-data + 3 scene (next/prev/info) + 1 main light
         // + 4 synthetic switches (ambient/wall_wash/desk/gradient)
-        // + 7 H2800 config entities (power-memory, brightness-pref, onetap-adjust,
-        //   button-indicator, motion-mode, motion-distance, motion-timeout)
-        // + 16 segment lights = 33
-        assert_eq!(lan_entities.len(), 33);
+        // + 4 LAN-safe config entities (power-memory, brightness-pref, onetap-adjust,
+        //   button-indicator; the 3 radar entities require AWS IoT for readback)
+        // + 16 segment lights = 30
+        assert_eq!(lan_entities.len(), 30);
         let lan_ids: std::collections::BTreeSet<&str> =
             lan_entities.unique_ids().into_iter().collect();
+        assert_eq!(lan_ids.len(), lan_entities.len());
         assert!(lan_ids.contains(format!("gv2mqtt-{id}").as_str()));
         for seg in 0..16 {
             assert!(
@@ -834,12 +822,21 @@ mod test {
                 "missing segment {seg} unique_id"
             );
         }
-        for uid in h2800_toggle_ids.iter().chain(h2800_config_ids.iter()) {
+        for uid in zone_and_gradient_ids
+            .iter()
+            .chain(lan_safe_config_ids.iter())
+        {
             assert!(lan_ids.contains(uid.as_str()), "missing LAN entity {uid}");
+        }
+        for uid in &radar_config_ids {
+            assert!(
+                !lan_ids.contains(uid.as_str()),
+                "LAN-only H2800 must not advertise radar entity {uid} without IoT readback"
+            );
         }
 
         // When Platform API also advertises the same 4 toggles plus powerSwitch,
-        // only powerSwitch is added — the 4 H2800 toggles must not be duplicated.
+        // only powerSwitch is added — the 4 zone/gradient toggles must not be duplicated.
         let mut with_platform = device_with_capabilities(
             "H2800",
             vec![
@@ -889,7 +886,7 @@ mod test {
         );
         let platform_only_ids: std::collections::BTreeSet<&str> =
             platform_only_entities.unique_ids().into_iter().collect();
-        for uid in &h2800_config_ids {
+        for uid in lan_safe_config_ids.iter().chain(radar_config_ids.iter()) {
             assert!(
                 !platform_only_ids.contains(uid.as_str()),
                 "Platform-only H2800 must not advertise {uid}"
@@ -930,14 +927,18 @@ mod test {
         );
         let iot_only_ids: std::collections::BTreeSet<&str> =
             iot_only_entities.unique_ids().into_iter().collect();
-        for uid in h2800_toggle_ids.iter().chain(h2800_config_ids.iter()) {
+        for uid in zone_and_gradient_ids
+            .iter()
+            .chain(lan_safe_config_ids.iter())
+            .chain(radar_config_ids.iter())
+        {
             assert!(
                 iot_only_ids.contains(uid.as_str()),
                 "IoT-only H2800 should advertise {uid}"
             );
         }
 
-        // An unrelated LAN light must not receive any H2800-specific entities.
+        // An unrelated LAN light must not receive any zone/gradient entities.
         let other = device_with_capabilities("H9999", vec![]);
         assert_eq!(entity_count(&other).await, 2);
     }

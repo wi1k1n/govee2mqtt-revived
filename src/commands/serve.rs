@@ -2,7 +2,7 @@ use crate::lan_api::Client as LanClient;
 use crate::opt_env_var;
 use crate::platform_api::{DeviceType, GoveeApiClient};
 use crate::service::device::Device;
-use crate::service::hass::spawn_hass_integration;
+use crate::service::hass::{lan_offline_unavailable_enabled, spawn_hass_integration};
 use crate::service::http::{run_http_server, run_ingress_server};
 use crate::service::iot::start_iot_client;
 use crate::service::platform_mqtt::{resolve_ca_location, start_platform_mqtt_client};
@@ -54,12 +54,25 @@ async fn poll_single_device(state: &StateHandle, device: &Device) -> anyhow::Res
     // <https://github.com/wez/govee2mqtt/issues/250>
     if let Some(lan_device) = &device.lan_device {
         if let Some(client) = state.get_lan_client().await {
-            if let Ok(status) = client.query_status_respecting_breaker(lan_device).await {
-                state
-                    .device_mut(&lan_device.sku, &lan_device.device)
-                    .await
-                    .set_lan_device_status(status);
-                state.notify_of_state_change(&lan_device.device).await.ok();
+            match client.query_status_respecting_breaker(lan_device).await {
+                Ok(status) => {
+                    state
+                        .device_mut(&lan_device.sku, &lan_device.device)
+                        .await
+                        .set_lan_device_status(status);
+                    state.notify_of_state_change(&lan_device.device).await.ok();
+                }
+                // Nothing else would tell Home Assistant that it has gone
+                Err(_) if lan_offline_unavailable_enabled() => {
+                    let gone = state
+                        .device_by_id(&lan_device.device)
+                        .await
+                        .is_some_and(|d| d.lan_stopped_answering(Utc::now()));
+                    if gone {
+                        state.notify_of_state_change(&lan_device.device).await.ok();
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
@@ -70,9 +83,9 @@ async fn poll_single_device(state: &StateHandle, device: &Device) -> anyhow::Res
         }
     }
 
-    if device.supports_h2800_hardware_settings() {
-        if let Err(err) = state.poll_h2800_settings(device).await {
-            log::error!("while polling H2800 settings for {device}: {err:#}");
+    if device.supports_zone_toggles() || device.supports_hardware_settings() {
+        if let Err(err) = state.poll_pt_real_status(device).await {
+            log::error!("while polling ptReal status for {device}: {err:#}");
         }
     }
 

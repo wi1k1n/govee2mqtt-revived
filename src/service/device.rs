@@ -1,7 +1,7 @@
 use crate::ble::{
-    H2800RadarConfig, NotifyElementState, NotifyEnergyMonitoring, NotifyH2800ZoneState,
-    NotifyHumidifierNightlightParams, NotifyKettleBaseStatus, NotifyKettleHeatingState,
-    NotifyKettleKeepWarm,
+    H2800RadarConfig, NotifyElementState, NotifyEnergyMonitoring, NotifyHumidifierNightlightParams,
+    NotifyKettleBaseStatus, NotifyKettleHeatingState, NotifyKettleKeepWarm, NotifyZoneState,
+    ZoneToggle,
 };
 use crate::commands::serve::POLL_INTERVAL;
 use crate::lan_api::{DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice};
@@ -22,6 +22,37 @@ use std::net::IpAddr;
 /// (such as H6159) or device ID, separated by commas. Some older lights
 /// accept those commands and ignore them.
 const NO_IOT_CONTROL_ENV_VAR: &str = "GOVEE_NO_IOT_CONTROL";
+
+/// Some models take brightness as a percentage but report it on another scale,
+/// to both the Platform API and AWS IoT. Returns what such a model reports at
+/// 1% and at 100%.
+fn brightness_report_range(sku: &str) -> Option<(u32, u32)> {
+    match sku {
+        // wez/govee2mqtt#756: 1% reads as 20, 50% as 136, 100% as 254
+        "H6104" => Some((20, 254)),
+        _ => None,
+    }
+}
+
+/// A brightness reported by the Platform API or AWS IoT as the percentage that
+/// sets it. Zero stays zero.
+pub(crate) fn reported_brightness_percent(sku: &str, reported: u32) -> u8 {
+    match brightness_report_range(sku) {
+        Some((low, high)) if reported > 0 => {
+            let above = reported.clamp(low, high) - low;
+            let span = high - low;
+            (1 + (above * 99 + span / 2) / span) as u8
+        }
+        _ => reported as u8,
+    }
+}
+
+/// Models that the Platform API accepts colour commands for and then ignores,
+/// so those commands, and no others, are sent over AWS IoT
+fn color_needs_iot(sku: &str) -> bool {
+    // fleshinachair/govee2mqtt-revived#13
+    sku == "H6104"
+}
 
 fn is_listed_device(list: &str, sku: &str, id: &str) -> bool {
     let id = id.replace(':', "");
@@ -81,16 +112,85 @@ fn with_segment_count(
     }
 }
 
-/// Per-zone on/off state for the H2800 Smart Monitor Light Bar.
+/// A control request the Platform API reported as successful
+#[derive(Clone, Debug)]
+pub struct PendingPlatformControl {
+    pub instance: String,
+    pub value: serde_json::Value,
+    pub issued: DateTime<Utc>,
+}
+
+/// How long a successful control request wins over a contradicting poll.
+/// The Platform API state can lag a control request by several seconds
+/// (wez/govee2mqtt#695).
+const PENDING_CONTROL_WINDOW_SECS: i64 = 25;
+
+/// Per-zone on/off state for 3-zone fixtures such as the H2800.
 ///
 /// Each zone is tracked independently as `Option<bool>` so an optimistic LAN
 /// toggle of one zone does not fabricate states for the other two zones when
 /// AWS IoT is not connected.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct H2800ZoneState {
+pub struct ZoneState {
     pub ambient: Option<bool>,
     pub wall_wash: Option<bool>,
     pub desk: Option<bool>,
+}
+
+impl ZoneState {
+    pub fn get(&self, zone: ZoneToggle) -> Option<bool> {
+        match zone {
+            ZoneToggle::Ambient => self.ambient,
+            ZoneToggle::WallWash => self.wall_wash,
+            ZoneToggle::Desk => self.desk,
+        }
+    }
+
+    pub fn set(&mut self, zone: ZoneToggle, on: bool) {
+        match zone {
+            ZoneToggle::Ambient => self.ambient = Some(on),
+            ZoneToggle::WallWash => self.wall_wash = Some(on),
+            ZoneToggle::Desk => self.desk = Some(on),
+        }
+    }
+
+    pub fn clear(&mut self, zone: ZoneToggle) {
+        match zone {
+            ZoneToggle::Ambient => self.ambient = None,
+            ZoneToggle::WallWash => self.wall_wash = None,
+            ZoneToggle::Desk => self.desk = None,
+        }
+    }
+
+    pub fn is_incomplete(&self) -> bool {
+        self.ambient.is_none() || self.wall_wash.is_none() || self.desk.is_none()
+    }
+}
+
+/// Cached hardware settings and radar state reported over AWS IoT or written
+/// optimistically over LAN `ptReal`.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HardwareSettingsState {
+    /// Power-Off Memory mode (`0` = previous status, `1` = stay on, `2` = stay off)
+    pub power_memory: Option<u8>,
+    /// True once `power_memory` has been confirmed by an IoT `aa 41` report
+    pub power_memory_confirmed: bool,
+    /// Ambient Brightness Preference (`1..=100`)
+    pub brightness_pref: Option<u8>,
+    /// True once `brightness_pref` has been confirmed by an IoT `aa 4b` report
+    pub brightness_pref_confirmed: bool,
+    /// Physical button indicator LED state (`aa 48` / `33 48`)
+    pub button_indicator: Option<bool>,
+    /// True once `button_indicator` has been confirmed by an IoT `aa 48` report
+    pub button_indicator_confirmed: bool,
+    /// H2800 Motion Mode / mmWave radar config (`aa 47 01` / `33 47 01`)
+    pub radar_config: Option<H2800RadarConfig>,
+    /// True once `radar_config` has been confirmed by an IoT `aa 47 01` report
+    pub radar_config_confirmed: bool,
+    /// Monotonic counter incremented on every `aa 47 01` IoT readback (not on local writes)
+    pub radar_config_read_seq: u64,
+    /// Timestamp of the last genuine `aa 47 01` IoT readback
+    pub radar_config_read_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -112,6 +212,10 @@ pub struct Device {
     pub http_device_state: Option<HttpDeviceState>,
     pub last_http_device_state_update: Option<DateTime<Utc>>,
 
+    /// A control request the Platform API accepted that its state endpoint
+    /// may not show yet (see `apply_platform_control`)
+    pub pending_platform_control: Option<PendingPlatformControl>,
+
     pub undoc_device_info: Option<UndocDeviceInfo>,
     pub last_undoc_device_info_update: Option<DateTime<Utc>>,
 
@@ -119,8 +223,8 @@ pub struct Device {
     pub last_iot_device_status_update: Option<DateTime<Utc>>,
 
     /// When an IoT packet last carried an explicit `state.mode`.
-    /// `last_iot_device_status_update` is re-stamped by every IoT packet,
-    /// including mode-less ones whose merge carries the cached mode
+    /// `last_iot_device_status_update` is re-stamped by every light-state-bearing
+    /// IoT packet, including mode-less ones whose merge carries the cached mode
     /// forward, so it cannot serve as the mode observation time.
     /// Stamped by the IoT subscriber merge (see service/iot.rs).
     pub last_iot_mode_update: Option<DateTime<Utc>>,
@@ -130,20 +234,17 @@ pub struct Device {
     /// Last reported main-panel / halo-ring state, for fixtures that
     /// have independently switchable elements
     pub element_state: Option<NotifyElementState>,
-    /// Last reported or optimistically toggled zone states for H2800
-    pub h2800_zone_state: H2800ZoneState,
-    /// Last reported or optimistically toggled gradient state (e.g. H2800 `aa 05 15`)
+    /// Last reported or optimistically toggled 3-zone states (`aa 36`)
+    pub zone_state: ZoneState,
+    /// True once `zone_state` has been confirmed by an IoT `aa 36` report
+    pub zone_state_confirmed: bool,
+    /// Last reported or optimistically toggled gradient state (`aa 05 15` / `aa a3`)
     pub gradient_state: Option<bool>,
-    /// Last reported or written H2800 Power-Off Memory mode (0=previous, 1=stay on, 2=stay off)
-    pub h2800_power_memory: Option<u8>,
-    /// Last reported or written H2800 Ambient Brightness Preference (1..=100)
-    pub h2800_brightness_pref: Option<u8>,
-    /// Last reported or written H2800 Button Indicator LED state (`aa 48` / `33 48`)
-    pub h2800_button_indicator: Option<bool>,
-    /// Last reported or written H2800 Motion Mode / mmWave radar config (`aa 47 01` / `33 47 01`)
-    pub h2800_radar_config: Option<H2800RadarConfig>,
-    /// Monotonic counter incremented on every `aa 47 01` IoT readback (not on local writes)
-    pub h2800_radar_config_read_seq: u64,
+    /// True once `gradient_state` has been confirmed by an IoT `aa 05 15` / `aa a3` report
+    pub gradient_state_confirmed: bool,
+    /// Last reported or written hardware settings (power-off memory, ambient
+    /// calibration, button indicator, and radar schedule)
+    pub hardware_settings: HardwareSettingsState,
     pub target_humidity_percent: Option<u8>,
     pub humidifier_work_mode: Option<u8>,
     pub humidifier_param_by_mode: HashMap<u8, u8>,
@@ -161,7 +262,7 @@ pub struct Device {
     /// has been restored, see restore_energy_counter
     pub energy_counter_restored: bool,
     pub last_energy_monitoring_poll: Option<DateTime<Utc>>,
-    pub last_h2800_settings_poll: Option<DateTime<Utc>>,
+    pub last_pt_real_status_poll: Option<DateTime<Utc>>,
 
     pub last_polled: Option<DateTime<Utc>>,
 
@@ -305,7 +406,11 @@ impl EnergyCounterState {
 }
 
 const ENERGY_MONITORING_POLL_INTERVAL: chrono::Duration = chrono::Duration::seconds(60);
-const H2800_SETTINGS_POLL_INTERVAL: chrono::Duration = chrono::Duration::seconds(300);
+const PT_REAL_STATUS_POLL_INTERVAL: chrono::Duration = chrono::Duration::seconds(300);
+
+/// How long a LAN device may go without answering before it counts as gone.
+/// It is asked about every 30 seconds, so one lost reply is not enough.
+const LAN_SILENCE_LIMIT: chrono::Duration = chrono::Duration::seconds(120);
 
 impl std::fmt::Display for Device {
     fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -463,59 +568,83 @@ impl Device {
         self.element_state.replace(params);
     }
 
-    pub fn set_h2800_zone_state(&mut self, zones: NotifyH2800ZoneState) {
-        self.h2800_zone_state = H2800ZoneState {
+    pub fn set_zone_state(&mut self, zones: NotifyZoneState) {
+        self.zone_state = ZoneState {
             ambient: Some(zones.ambient),
             wall_wash: Some(zones.wall_wash),
             desk: Some(zones.desk),
         };
+        self.zone_state_confirmed = true;
     }
 
-    pub fn set_h2800_zone_toggle(&mut self, instance: &str, on: bool) {
-        match instance {
-            "ambientLightToggle" => self.h2800_zone_state.ambient = Some(on),
-            "wallWashingLightToggle" => self.h2800_zone_state.wall_wash = Some(on),
-            "deskLightToggle" => self.h2800_zone_state.desk = Some(on),
-            _ => {}
-        }
+    pub fn set_zone_toggle(&mut self, zone: ZoneToggle, on: bool) {
+        self.zone_state.set(zone, on);
+        self.zone_state_confirmed = false;
     }
 
-    pub fn clear_h2800_zone_toggle(&mut self, instance: &str) {
-        match instance {
-            "ambientLightToggle" => self.h2800_zone_state.ambient = None,
-            "wallWashingLightToggle" => self.h2800_zone_state.wall_wash = None,
-            "deskLightToggle" => self.h2800_zone_state.desk = None,
-            _ => {}
-        }
+    pub fn clear_zone_toggle(&mut self, zone: ZoneToggle) {
+        self.zone_state.clear(zone);
+        self.zone_state_confirmed = false;
     }
 
     pub fn set_gradient_state(&mut self, on: bool) {
         self.gradient_state.replace(on);
+        self.gradient_state_confirmed = false;
+    }
+
+    pub fn set_gradient_state_from_iot(&mut self, on: bool) {
+        self.gradient_state.replace(on);
+        self.gradient_state_confirmed = true;
     }
 
     pub fn clear_gradient_state(&mut self) {
         self.gradient_state = None;
+        self.gradient_state_confirmed = false;
     }
 
-    pub fn set_h2800_power_memory(&mut self, mode: u8) {
-        self.h2800_power_memory.replace(mode);
+    pub fn set_power_memory(&mut self, mode: u8) {
+        self.hardware_settings.power_memory.replace(mode);
+        self.hardware_settings.power_memory_confirmed = false;
     }
 
-    pub fn set_h2800_brightness_pref(&mut self, pref: u8) {
-        self.h2800_brightness_pref.replace(pref);
+    pub fn set_power_memory_from_iot(&mut self, mode: u8) {
+        self.hardware_settings.power_memory.replace(mode);
+        self.hardware_settings.power_memory_confirmed = true;
     }
 
-    pub fn set_h2800_button_indicator(&mut self, on: bool) {
-        self.h2800_button_indicator.replace(on);
+    pub fn set_brightness_pref(&mut self, pref: u8) {
+        self.hardware_settings.brightness_pref.replace(pref);
+        self.hardware_settings.brightness_pref_confirmed = false;
     }
 
-    pub fn set_h2800_radar_config(&mut self, cfg: H2800RadarConfig) {
-        self.h2800_radar_config.replace(cfg);
+    pub fn set_brightness_pref_from_iot(&mut self, pref: u8) {
+        self.hardware_settings.brightness_pref.replace(pref);
+        self.hardware_settings.brightness_pref_confirmed = true;
     }
 
-    pub fn set_h2800_radar_config_from_iot(&mut self, cfg: H2800RadarConfig) {
-        self.h2800_radar_config.replace(cfg);
-        self.h2800_radar_config_read_seq = self.h2800_radar_config_read_seq.wrapping_add(1);
+    pub fn set_button_indicator(&mut self, on: bool) {
+        self.hardware_settings.button_indicator.replace(on);
+        self.hardware_settings.button_indicator_confirmed = false;
+    }
+
+    pub fn set_button_indicator_from_iot(&mut self, on: bool) {
+        self.hardware_settings.button_indicator.replace(on);
+        self.hardware_settings.button_indicator_confirmed = true;
+    }
+
+    pub fn set_radar_config(&mut self, cfg: H2800RadarConfig) {
+        self.hardware_settings.radar_config.replace(cfg);
+        self.hardware_settings.radar_config_confirmed = false;
+    }
+
+    pub fn set_radar_config_from_iot(&mut self, cfg: H2800RadarConfig) {
+        self.hardware_settings.radar_config.replace(cfg);
+        self.hardware_settings.radar_config_confirmed = true;
+        self.hardware_settings.radar_config_read_seq =
+            self.hardware_settings.radar_config_read_seq.wrapping_add(1);
+        self.hardware_settings
+            .radar_config_read_at
+            .replace(Utc::now());
     }
 
     pub fn set_nightlight_state(&mut self, params: NotifyHumidifierNightlightParams) {
@@ -584,20 +713,26 @@ impl Device {
         self.last_energy_monitoring_poll.replace(Utc::now());
     }
 
-    pub fn set_last_h2800_settings_poll(&mut self) {
-        self.last_h2800_settings_poll.replace(Utc::now());
+    pub fn set_last_pt_real_status_poll(&mut self) {
+        self.last_pt_real_status_poll.replace(Utc::now());
     }
 
     pub fn supports_energy_monitoring(&self) -> bool {
         resolve_quirk(&self.sku).is_some_and(|quirk| quirk.energy_monitoring)
     }
 
-    pub fn supports_lan_element_toggle(&self) -> bool {
-        resolve_quirk(&self.sku).is_some_and(|quirk| quirk.lan_element_toggle)
+    pub fn supports_zone_toggles(&self) -> bool {
+        resolve_quirk(&self.sku).is_some_and(|quirk| quirk.zone_toggles)
     }
 
-    pub fn supports_h2800_hardware_settings(&self) -> bool {
-        resolve_quirk(&self.sku).is_some_and(|quirk| quirk.h2800_hardware_settings)
+    pub fn supports_hardware_settings(&self) -> bool {
+        resolve_quirk(&self.sku).is_some_and(|quirk| quirk.hardware_settings)
+    }
+
+    pub fn has_iot_topic(&self) -> bool {
+        self.undoc_device_info
+            .as_ref()
+            .is_some_and(|info| info.entry.device_topic().is_ok())
     }
 
     pub fn energy_monitoring_poll_due(&self) -> bool {
@@ -605,9 +740,23 @@ impl Device {
             .is_none_or(|last| Utc::now() - last >= ENERGY_MONITORING_POLL_INTERVAL)
     }
 
-    pub fn h2800_settings_poll_due(&self) -> bool {
-        self.last_h2800_settings_poll
-            .is_none_or(|last| Utc::now() - last >= H2800_SETTINGS_POLL_INTERVAL)
+    pub fn zone_status_hydration_needed(&self) -> bool {
+        self.supports_zone_toggles()
+            && (self.zone_state.is_incomplete()
+                || !self.zone_state_confirmed
+                || self.gradient_state.is_none()
+                || !self.gradient_state_confirmed)
+    }
+
+    pub fn pt_real_status_poll_due(&self) -> bool {
+        self.last_pt_real_status_poll
+            .is_none_or(|last| Utc::now() - last >= PT_REAL_STATUS_POLL_INTERVAL)
+    }
+
+    pub fn radar_config_refresh_due(&self) -> bool {
+        self.hardware_settings
+            .radar_config_read_at
+            .is_none_or(|last| Utc::now() - last >= PT_REAL_STATUS_POLL_INTERVAL)
     }
 
     /// Discards the energy monitoring readings once they are too old
@@ -629,6 +778,15 @@ impl Device {
     pub fn set_lan_device(&mut self, device: LanDevice) {
         self.lan_device.replace(device);
         self.last_lan_device_update.replace(Utc::now());
+    }
+
+    /// Whether this device used to answer LAN status requests and no longer
+    /// does. A device that never answered is unknown rather than gone.
+    pub fn lan_stopped_answering(&self, now: DateTime<Utc>) -> bool {
+        self.lan_device.is_some()
+            && self
+                .last_lan_device_status_update
+                .is_some_and(|last| now - last > LAN_SILENCE_LIMIT)
     }
 
     /// Update the LAN device status information
@@ -655,10 +813,69 @@ impl Device {
         self.last_http_device_update.replace(Utc::now());
     }
 
-    pub fn set_http_device_state(&mut self, state: HttpDeviceState) {
+    pub fn set_http_device_state(&mut self, mut state: HttpDeviceState) {
+        if let Some(pending) = self.pending_platform_control.clone() {
+            let fresh = Utc::now()
+                .signed_duration_since(pending.issued)
+                .num_seconds()
+                < PENDING_CONTROL_WINDOW_SECS;
+            let cap = state
+                .capabilities
+                .iter_mut()
+                .find(|c| c.instance.eq_ignore_ascii_case(&pending.instance));
+            match cap {
+                Some(cap) if fresh && cap.state.pointer("/value") != Some(&pending.value) => {
+                    // Stale: keep showing the value the control request set
+                    log::info!(
+                        "Platform API state for {} {} lags the last command; keeping {}",
+                        self.id,
+                        pending.instance,
+                        pending.value
+                    );
+                    cap.state = serde_json::json!({ "value": pending.value });
+                }
+                _ => {
+                    self.pending_platform_control.take();
+                }
+            }
+        }
         self.http_device_state.replace(state);
         self.last_http_device_state_update.replace(Utc::now());
         self.clear_scene_if_light_powered_off(self.compute_http_device_state());
+    }
+
+    /// Apply a control request that the Platform API reported as
+    /// successful to the cached Platform API state, so the new state is
+    /// reported at once instead of after the follow-up poll. Returns true
+    /// when the cached state changed.
+    pub fn apply_platform_control(&mut self, instance: &str, value: serde_json::Value) -> bool {
+        let Some(state) = self.http_device_state.as_mut() else {
+            return false;
+        };
+        let Some(cap) = state
+            .capabilities
+            .iter_mut()
+            .find(|c| c.instance.eq_ignore_ascii_case(instance))
+        else {
+            return false;
+        };
+        cap.state = serde_json::json!({ "value": value.clone() });
+        self.last_http_device_state_update.replace(Utc::now());
+        self.pending_platform_control
+            .replace(PendingPlatformControl {
+                instance: instance.to_string(),
+                value,
+                issued: Utc::now(),
+            });
+        true
+    }
+
+    /// True while a recent control request still waits for the Platform
+    /// API state to agree with it
+    pub fn has_pending_platform_control(&self) -> bool {
+        self.pending_platform_control.as_ref().is_some_and(|p| {
+            Utc::now().signed_duration_since(p.issued).num_seconds() < PENDING_CONTROL_WINDOW_SECS
+        })
     }
 
     pub fn set_undoc_device_info(
@@ -770,7 +987,7 @@ impl Device {
                         };
                     }
                     "brightness" => {
-                        brightness = value.value as u8;
+                        brightness = reported_brightness_percent(&self.sku, value.value);
                     }
                     "colorTemperatureK" => {
                         kelvin = value.value;
@@ -1082,10 +1299,26 @@ impl Device {
                 .any(|entry| entry.trim().to_lowercase() == name.to_lowercase())
     }
 
-    pub fn iot_api_supported(&self) -> bool {
-        if std::env::var(NO_IOT_CONTROL_ENV_VAR)
+    /// The user asked for this device not to be controlled over AWS IoT
+    fn declines_iot_control(&self) -> bool {
+        std::env::var(NO_IOT_CONTROL_ENV_VAR)
             .is_ok_and(|list| is_listed_device(&list, &self.sku, &self.id))
-        {
+    }
+
+    /// The `ptReal` frames that set this colour, for models that ignore the
+    /// usual AWS IoT colour command as well as the Platform API's
+    pub fn iot_color_frames(&self, r: u8, g: u8, b: u8) -> Option<Vec<String>> {
+        // fleshinachair/govee2mqtt-revived#13
+        (self.sku == "H6104").then(|| crate::ble::power_on_and_mode_color_frames(r, g, b))
+    }
+
+    /// Whether to send colour and colour temperature over AWS IoT
+    pub fn iot_color_supported(&self) -> bool {
+        self.iot_api_supported() || (color_needs_iot(&self.sku) && !self.declines_iot_control())
+    }
+
+    pub fn iot_api_supported(&self) -> bool {
+        if self.declines_iot_control() {
             return false;
         }
 
@@ -1188,6 +1421,26 @@ impl Device {
     }
 
     fn reported_segments(&self) -> Option<std::ops::Range<u32>> {
+        // The permanent outdoor lights size their groups by installed length.
+        // The account knows the real count; the Platform API range does not
+        // (it reports 15 or 24 on a 90-light H706B that has 18 groups).
+        // Only the account's count wins here, and only when the strip is
+        // controlled over LAN: the Platform API cannot address more groups
+        // than its own range. Without an account count the normal order
+        // below applies, and `segment_counts` can correct any strip.
+        if self.lan_device.is_some()
+            && self.local_segment_protocol() == Some(LocalSegmentProtocol::GroupMaskPtReal)
+        {
+            if let Some(count) = self
+                .undoc_device_info
+                .as_ref()
+                .and_then(|info| info.entry.device_ext.device_settings.segment_count)
+                .filter(|&count| count > 0 && count <= crate::ble::GROUP_MASK_MAX_GROUPS)
+            {
+                return Some(0..count);
+            }
+        }
+
         if let Some(range) = self
             .http_device_info
             .as_ref()
@@ -1212,6 +1465,122 @@ impl Device {
 
 #[cfg(test)]
 mod test {
+    fn power_state(value: u32) -> HttpDeviceState {
+        serde_json::from_value(serde_json::json!({
+            "sku": "H605C",
+            "device": "AA:BB:CC:DD:EE:FF:42:2A",
+            "capabilities": [
+                {"type": "devices.capabilities.online", "instance": "online", "state": {"value": true}},
+                {"type": "devices.capabilities.on_off", "instance": "powerSwitch", "state": {"value": value}}
+            ]
+        }))
+        .unwrap()
+    }
+
+    /// fleshinachair/govee2mqtt-revived#13: the strip ignores colour sent
+    /// through the Platform API. Power and brightness work, so stay there.
+    #[test]
+    fn h6104_sends_only_color_over_iot() {
+        let strip = Device::new("H6104", "AA:BB:CC:DD:EE:FF:61:04");
+        assert!(strip.iot_color_supported());
+        assert!(!strip.iot_api_supported());
+
+        let unknown = Device::new("H9999", "AA:BB:CC:DD:EE:FF:99:99");
+        assert!(!unknown.iot_color_supported());
+    }
+
+    /// fleshinachair/govee2mqtt-revived#13: the reporter set red on the strip
+    /// with this frame over Bluetooth and read the colour back
+    #[test]
+    fn h6104_color_is_sent_as_its_own_frames() {
+        let frame = |head: &[u8], checksum: u8| {
+            let mut bytes = head.to_vec();
+            bytes.resize(19, 0);
+            bytes.push(checksum);
+            data_encoding::BASE64.encode(&bytes)
+        };
+
+        let strip = Device::new("H6104", "AA:BB:CC:DD:EE:FF:61:04");
+        assert_eq!(
+            strip.iot_color_frames(255, 0, 0),
+            Some(vec![
+                frame(&[0x33, 0x01, 0x01], 0x33),
+                frame(&[0x33, 0x05, 0x02, 0xff], 0xcb),
+            ])
+        );
+
+        let other = Device::new("H6072", "AA:BB:CC:DD:EE:FF:60:72");
+        assert_eq!(other.iot_color_frames(255, 0, 0), None);
+    }
+
+    /// wez/govee2mqtt#756, with the reporter's readings
+    #[test]
+    fn h6104_brightness_reads_back_as_the_percentage_sent() {
+        let reported = |sku: &str, value: u32| {
+            let state: HttpDeviceState = serde_json::from_value(serde_json::json!({
+                "sku": sku,
+                "device": "AA:BB:CC:DD:EE:FF:61:04",
+                "capabilities": [{
+                    "type": "devices.capabilities.range",
+                    "instance": "brightness",
+                    "state": {"value": value}
+                }]
+            }))
+            .unwrap();
+            let mut device = Device::new(sku, "AA:BB:CC:DD:EE:FF:61:04");
+            device.set_http_device_state(state);
+            device.compute_http_device_state().unwrap().brightness
+        };
+
+        for (value, percent) in [
+            (0, 0),
+            (20, 1),
+            (89, 30),
+            (113, 40),
+            (136, 50),
+            (184, 70),
+            (254, 100),
+            // Outside what was seen: held to the ends
+            (5, 1),
+            (255, 100),
+        ] {
+            assert_eq!(reported("H6104", value), percent, "{value}");
+        }
+
+        // Other models are passed through as before
+        assert_eq!(reported("H605C", 89), 89);
+    }
+
+    /// wez/govee2mqtt#695
+    #[test]
+    fn platform_control_shows_at_once_and_survives_a_stale_poll() {
+        let mut device = Device::new("H605C", "AA:BB:CC:DD:EE:FF:42:2A");
+        device.set_http_device_state(power_state(0));
+        assert!(!device.compute_http_device_state().unwrap().on);
+
+        assert!(device.apply_platform_control("powerSwitch", serde_json::json!(1)));
+        assert!(device.compute_http_device_state().unwrap().on);
+        assert!(device.has_pending_platform_control());
+
+        // A poll that still reports the old value does not undo the command
+        device.set_http_device_state(power_state(0));
+        assert!(device.compute_http_device_state().unwrap().on);
+        assert!(device.has_pending_platform_control());
+
+        // A poll that agrees clears the pending command
+        device.set_http_device_state(power_state(1));
+        assert!(!device.has_pending_platform_control());
+        device.set_http_device_state(power_state(0));
+        assert!(!device.compute_http_device_state().unwrap().on);
+    }
+
+    #[test]
+    fn platform_control_without_cached_state_is_ignored() {
+        let mut device = Device::new("H605C", "AA:BB:CC:DD:EE:FF:42:2A");
+        assert!(!device.apply_platform_control("powerSwitch", serde_json::json!(1)));
+        assert!(!device.has_pending_platform_control());
+    }
+
     /// wez/govee2mqtt#672
     #[test]
     fn sensor_poll_interval_is_bounded() {
@@ -1815,6 +2184,110 @@ mod test {
         // A strip with no segment support gains none
         let bare = Device::new("H61E5", "AA:BB:CC:DD:EE:FF:42:2A");
         assert_eq!(bare.known_segments(), None);
+    }
+
+    #[test]
+    fn a_lan_device_is_gone_only_after_it_stops_answering() {
+        let mut device = Device::new("H607C", "AA:BB:CC:DD:EE:FF:00:02");
+        let now = Utc::now();
+        let much_later = now + chrono::Duration::hours(1);
+
+        // Never found, or found but never answering: unknown, not gone
+        assert!(!device.lan_stopped_answering(much_later));
+        device.set_lan_device(lan_device("H607C"));
+        assert!(!device.lan_stopped_answering(much_later));
+
+        device.last_lan_device_status_update = Some(now);
+        assert!(!device.lan_stopped_answering(now + chrono::Duration::seconds(90)));
+        assert!(device.lan_stopped_answering(now + chrono::Duration::seconds(121)));
+
+        // A new reply brings it back
+        device.last_lan_device_status_update = Some(much_later);
+        assert!(!device.lan_stopped_answering(much_later));
+    }
+
+    #[test]
+    fn permanent_lights_take_the_account_group_count_only_over_lan() {
+        let platform = || -> HttpDeviceInfo {
+            serde_json::from_value(serde_json::json!({
+                "sku": "H706B",
+                "device": "AA:BB:CC:DD:EE:FF:70:6B",
+                "deviceName": "Strip",
+                "type": "devices.types.light",
+                "capabilities": [{
+                    "type": "devices.capabilities.segment_color_setting",
+                    "instance": "segmentedColorRgb",
+                    "parameters": {
+                        "dataType": "STRUCT",
+                        "fields": [{
+                            "fieldName": "segment",
+                            "dataType": "Array",
+                            "elementType": "INTEGER",
+                            "size": {"min": 1, "max": 15},
+                            "elementRange": {"min": 0, "max": 14},
+                            "required": true
+                        }]
+                    }
+                }]
+            }))
+            .unwrap()
+        };
+        let account = |settings: &str| -> crate::undoc_api::DeviceEntry {
+            serde_json::from_value(serde_json::json!({
+                "attributesId": 0,
+                "device": "AA:BB:CC:DD:EE:FF:70:6B",
+                "deviceExt": {
+                    "deviceSettings": settings,
+                    "extResources": "{}",
+                    "lastDeviceData": "{}"
+                },
+                "deviceName": "Strip",
+                "goodsType": 0,
+                "groupId": 0,
+                "sku": "H706B",
+                "spec": "",
+                "supportScene": 0,
+                "versionHard": "",
+                "versionSoft": ""
+            }))
+            .unwrap()
+        };
+        let lan = || LanDevice {
+            ip: "192.0.2.10".parse().unwrap(),
+            device: "AA:BB:CC:DD:EE:FF:70:6B".to_string(),
+            sku: "H706B".to_string(),
+            ble_version_hard: String::new(),
+            ble_version_soft: String::new(),
+            wifi_version_hard: String::new(),
+            wifi_version_soft: String::new(),
+        };
+
+        // Cloud only: the Platform API range, even when the account knows more
+        let mut cloud = Device::new("H706B", "AA:BB:CC:DD:EE:FF:70:6B");
+        cloud.http_device_info = Some(platform());
+        cloud.set_undoc_device_info(account(r#"{"segmentCount": 20}"#), None);
+        assert_eq!(cloud.reported_segments(), Some(0..15));
+
+        // LAN with the account count: the account wins
+        let mut local = Device::new("H706B", "AA:BB:CC:DD:EE:FF:70:6B");
+        local.http_device_info = Some(platform());
+        local.set_undoc_device_info(account(r#"{"segmentCount": 20}"#), None);
+        local.set_lan_device(lan());
+        assert_eq!(local.reported_segments(), Some(0..20));
+
+        // LAN with no account count: no fixed count, the Platform API range stays
+        let mut no_count = Device::new("H706B", "AA:BB:CC:DD:EE:FF:70:6B");
+        no_count.http_device_info = Some(platform());
+        no_count.set_undoc_device_info(account("{}"), None);
+        no_count.set_lan_device(lan());
+        assert_eq!(no_count.reported_segments(), Some(0..15));
+
+        // An odd account value is ignored, not fatal
+        let mut odd = Device::new("H706B", "AA:BB:CC:DD:EE:FF:70:6B");
+        odd.http_device_info = Some(platform());
+        odd.set_undoc_device_info(account(r#"{"segmentCount": -1}"#), None);
+        odd.set_lan_device(lan());
+        assert_eq!(odd.reported_segments(), Some(0..15));
     }
 
     #[test]

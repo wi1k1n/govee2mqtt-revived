@@ -81,6 +81,11 @@ impl EntityInstance for KettleOutOfWater {
         self.sensor.publish(state, client).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         let Some(device) = self.state.device_by_id(&self.device_id).await else {
             log::warn!(
@@ -142,6 +147,11 @@ impl KettleOnBase {
 impl EntityInstance for KettleOnBase {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await
+    }
+
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.sensor.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {

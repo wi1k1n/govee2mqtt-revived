@@ -27,6 +27,11 @@ impl EntityInstance for SceneConfig {
         self.publish(state, client).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.base.unique_id
+    }
+
     async fn notify_state(&self, _client: &HassClient) -> anyhow::Result<()> {
         // Scenes have no state
         Ok(())

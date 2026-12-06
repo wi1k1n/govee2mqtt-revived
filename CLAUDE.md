@@ -193,10 +193,11 @@ first discovery exits the process (upstream #76). Cloud discovery repeats every 
   Discovery configs are not retained, so a missed `online` leaves every entity
   `unavailable`.
 - Availability is not retained, so it is re-published every 60 s.
-- A device found after registration gets only its own configs published, by
-  `watch_for_late_devices`. Republishing everything would bring back entities
-  the user deleted.
-- With `GOVEE_OFFLINE_UNAVAILABLE=true`, device entities also depend on a
+- A device found after registration, or first described by the Platform API
+  after it, gets only its own configs published, by `watch_for_late_devices`.
+  Republishing everything would bring back entities the user deleted.
+- With `GOVEE_OFFLINE_UNAVAILABLE=true` or
+  `GOVEE_LAN_OFFLINE_UNAVAILABLE=true`, device entities also depend on a
   retained `gv2mqtt/<id>/availability`.
 - The energy counter of a monitoring plug is saved in a retained
   `gv2mqtt/energy/<id>/counter`, which the bridge subscribes to itself.
@@ -271,7 +272,9 @@ what Govee's metadata gets wrong.
 - Modifiers include `with_color_temp_range`, `with_iot_api_support`, and
   `with_platform_temperature_sensor_units`; see the file for the rest.
 - A device with no quirk gets **no IoT control** (`iot_api_supported()` is
-  false), so commands go over LAN or the slower Platform API.
+  false), so commands go over LAN or the slower Platform API. The exception is
+  color on models listed in `color_needs_iot`. Where a model also ignores the
+  usual IoT color command, `iot_color_frames` gives the `ptReal` frames.
 - A quirk's explicit color temperature range overrides the Platform API. The
   generic `DEFAULT_COLOR_TEMP_RANGE` yields to a usable Platform API range,
   unless the quirk avoids the Platform API.

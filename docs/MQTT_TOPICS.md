@@ -46,6 +46,8 @@ arrive over a separate connection to Govee and need nothing from your broker.
 | `gv2mqtt/<id>/set-music-sensitivity` | `0` to `100` |
 | `gv2mqtt/<id>/clear-music-sensitivity` | Anything |
 | `gv2mqtt/<id>/set-music-palette` | See [music mode](MUSIC_MODE.md). Off unless enabled |
+| `gv2mqtt/<id>/set-pixels` | Permanent outdoor lights (H706A/B/C) only. JSON such as `{"leds":"1-3:ff0000,5:00ff00","background":"000000","speed":0,"brightness":100}`. Light numbers start at 1, as in the Govee app. Lights not listed show `background`. `speed` 0 is still; higher values make the picture run |
+| `gv2mqtt/<id>/set-group-white` | Permanent outdoor lights (H706A/B/C) only. JSON such as `{"groups":"5-8","kelvin":2700}`. Groups start at 1 and hold five lights each. Uses the white LEDs (2000-9000 K) |
 | `gv2mqtt/<id>/request-platform-data` | Anything |
 | `gv2mqtt/oneclick` | The name of a Tap-to-Run scene |
 | `gv2mqtt/purge-caches` | Anything |
@@ -58,7 +60,7 @@ arrive over a separate connection to Govee and need nothing from your broker.
 |---|---|
 | `<prefix>/<component>/<unique_id>/config` | Home Assistant discovery. Not retained |
 | `gv2mqtt/availability` | `online` or `offline`, repeated every minute. Not retained |
-| `gv2mqtt/<id>/availability` | The same for one device, only with `offline_unavailable`. Retained |
+| `gv2mqtt/<id>/availability` | The same for one device, only with `offline_unavailable` or `lan_offline_unavailable`. Retained |
 | `gv2mqtt/light/<id>/state` | Light state as JSON |
 | `gv2mqtt/light/<id>/state/<segment>` | Segment state as JSON |
 | `gv2mqtt/switch/<id>/<instance>/state` | `ON` or `OFF` |
@@ -81,14 +83,3 @@ arrive over a separate connection to Govee and need nothing from your broker.
 | `gv2mqtt/<id>/notify-motion-timeout` | The H2800 mmWave radar delayed shut-off in seconds (`30` to `900`) |
 | `gv2mqtt/<id>/scene-catalog` | The scenes by category, as JSON. Retained |
 | `gv2mqtt/energy/<id>/counter` | The saved energy counter. Retained |
-
-### H2800 hardware settings without AWS IoT
-
-On the H2800, zone toggles, gradient, power-off memory, ambient brightness
-preference, button indicator, and motion settings can all be written over LAN
-`ptReal`, but Govee's LAN protocol has no readback for those registers. Without
-AWS IoT configured, those entities remain `unknown` in Home Assistant until set
-from Home Assistant. For motion settings without IoT, toggle `Motion Mode` first
-(which initializes a 24/7 schedule); `Motion Distance` and `Motion Timeout`
-refuse writes until `Motion Mode` has been set so they cannot turn radar sensing
-off unexpectedly.

@@ -39,6 +39,7 @@ DevicesResponse {
                     ),
                     ic_sub_1: None,
                     ic_sub_2: None,
+                    segment_count: None,
                     secret_code: None,
                     boil_water_completed_noti_on_off: true,
                     boil_water_exception_noti_on_off: false,
@@ -178,6 +179,7 @@ DevicesResponse {
                     ),
                     ic_sub_1: None,
                     ic_sub_2: None,
+                    segment_count: None,
                     secret_code: None,
                     boil_water_completed_noti_on_off: true,
                     boil_water_exception_noti_on_off: false,
@@ -317,6 +319,7 @@ DevicesResponse {
                     ),
                     ic_sub_1: None,
                     ic_sub_2: None,
+                    segment_count: None,
                     secret_code: None,
                     boil_water_completed_noti_on_off: true,
                     boil_water_exception_noti_on_off: false,
@@ -456,6 +459,7 @@ DevicesResponse {
                     ),
                     ic_sub_1: None,
                     ic_sub_2: None,
+                    segment_count: None,
                     secret_code: Some(
                         REDACTED,
                     ),
@@ -601,6 +605,7 @@ DevicesResponse {
                     ic_sub_2: Some(
                         12,
                     ),
+                    segment_count: None,
                     secret_code: Some(
                         REDACTED,
                     ),
@@ -742,6 +747,7 @@ DevicesResponse {
                     ),
                     ic_sub_1: None,
                     ic_sub_2: None,
+                    segment_count: None,
                     secret_code: Some(
                         REDACTED,
                     ),
@@ -883,6 +889,7 @@ DevicesResponse {
                     ),
                     ic_sub_1: None,
                     ic_sub_2: None,
+                    segment_count: None,
                     secret_code: Some(
                         REDACTED,
                     ),
@@ -1024,6 +1031,7 @@ DevicesResponse {
                     ),
                     ic_sub_1: None,
                     ic_sub_2: None,
+                    segment_count: None,
                     secret_code: Some(
                         REDACTED,
                     ),
@@ -1165,6 +1173,7 @@ DevicesResponse {
                     ),
                     ic_sub_1: None,
                     ic_sub_2: None,
+                    segment_count: None,
                     secret_code: None,
                     boil_water_completed_noti_on_off: true,
                     boil_water_exception_noti_on_off: false,
@@ -1304,6 +1313,7 @@ DevicesResponse {
                     ),
                     ic_sub_1: None,
                     ic_sub_2: None,
+                    segment_count: None,
                     secret_code: None,
                     boil_water_completed_noti_on_off: true,
                     boil_water_exception_noti_on_off: false,

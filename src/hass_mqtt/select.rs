@@ -75,6 +75,11 @@ impl EntityInstance for WorkModeSelect {
         self.select.publish(state, client).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.select.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         let Some(device) = self.state.device_by_id(&self.device_id).await else {
             log::warn!(
@@ -157,6 +162,11 @@ impl EntityInstance for SceneModeSelect {
         self.select.publish(state, client).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.select.base.unique_id
+    }
+
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         let Some(device) = self.state.device_by_id(&self.device_id).await else {
             log::warn!(
@@ -194,36 +204,36 @@ pub async fn mqtt_set_mode_scene(
     Ok(())
 }
 
-const H2800_POWER_MEMORY_OPTIONS: [&str; 3] = ["Previous Status", "Stay On", "Stay Off"];
+const POWER_MEMORY_OPTIONS: [&str; 3] = ["Previous Status", "Stay On", "Stay Off"];
 
-fn h2800_power_memory_label(mode: u8) -> Option<&'static str> {
-    H2800_POWER_MEMORY_OPTIONS.get(usize::from(mode)).copied()
+fn power_memory_label(mode: u8) -> Option<&'static str> {
+    POWER_MEMORY_OPTIONS.get(usize::from(mode)).copied()
 }
 
-fn h2800_power_memory_code(label: &str) -> anyhow::Result<u8> {
+fn power_memory_code(label: &str) -> anyhow::Result<u8> {
     match label.trim() {
         "Previous Status" => Ok(0),
         "Stay On" => Ok(1),
         "Stay Off" => Ok(2),
-        other => anyhow::bail!("unsupported H2800 power-off memory option {other:?}"),
+        other => anyhow::bail!("unsupported power-off memory option {other:?}"),
     }
 }
 
-fn h2800_power_memory_state_topic(device: &ServiceDevice) -> String {
+fn power_memory_state_topic(device: &ServiceDevice) -> String {
     format!("gv2mqtt/{}/notify-power-memory", topic_safe_id(device))
 }
 
-pub struct H2800PowerMemorySelect {
+pub struct PowerMemorySelect {
     select: SelectConfig,
     device_id: String,
     state: StateHandle,
 }
 
-impl H2800PowerMemorySelect {
+impl PowerMemorySelect {
     pub fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Self> {
         let id = topic_safe_id(device);
         let command_topic = instantiate_route(SET_POWER_MEMORY_ROUTE, &[("id", &id)])?;
-        let state_topic = h2800_power_memory_state_topic(device);
+        let state_topic = power_memory_state_topic(device);
         let unique_id = format!("gv2mqtt-{id}-power-memory");
 
         Ok(Self {
@@ -240,7 +250,7 @@ impl H2800PowerMemorySelect {
                 },
                 command_topic,
                 state_topic,
-                options: H2800_POWER_MEMORY_OPTIONS
+                options: POWER_MEMORY_OPTIONS
                     .iter()
                     .map(|s| (*s).to_string())
                     .collect(),
@@ -252,14 +262,14 @@ impl H2800PowerMemorySelect {
 }
 
 #[async_trait::async_trait]
-impl EntityInstance for H2800PowerMemorySelect {
+impl EntityInstance for PowerMemorySelect {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.select.publish(state, client).await
     }
 
     #[cfg(test)]
-    fn unique_id(&self) -> Option<&str> {
-        Some(&self.select.base.unique_id)
+    fn unique_id(&self) -> &str {
+        &self.select.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -271,7 +281,11 @@ impl EntityInstance for H2800PowerMemorySelect {
             return Ok(());
         };
 
-        if let Some(label) = device.h2800_power_memory.and_then(h2800_power_memory_label) {
+        if let Some(label) = device
+            .hardware_settings
+            .power_memory
+            .and_then(power_memory_label)
+        {
             client.publish(&self.select.state_topic, label).await?;
         }
         Ok(())
@@ -283,26 +297,26 @@ pub async fn mqtt_set_power_memory(
     Params(IdParameter { id }): Params<IdParameter>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    let mode = h2800_power_memory_code(&option)?;
+    let mode = power_memory_code(&option)?;
     let device = state.resolve_device_for_control(&id).await?;
     state
-        .device_set_h2800_power_memory(&device, mode)
+        .device_set_power_memory(&device, mode)
         .await
         .context("mqtt_set_power_memory")?;
 
     if let Some(client) = state.get_hass_client().await {
-        if let Some(label) = h2800_power_memory_label(mode) {
+        if let Some(label) = power_memory_label(mode) {
             client
-                .publish(h2800_power_memory_state_topic(&device), label)
+                .publish(power_memory_state_topic(&device), label)
                 .await?;
         }
     }
     Ok(())
 }
 
-const H2800_MOTION_DISTANCE_OPTIONS: [&str; 2] = ["80cm", "1.5m"];
+const MOTION_DISTANCE_OPTIONS: [&str; 2] = ["80cm", "1.5m"];
 
-fn h2800_motion_distance_label(code: u8) -> Option<&'static str> {
+fn motion_distance_label(code: u8) -> Option<&'static str> {
     match code {
         crate::ble::H2800RadarConfig::DISTANCE_80CM => Some("80cm"),
         crate::ble::H2800RadarConfig::DISTANCE_150CM => Some("1.5m"),
@@ -310,29 +324,29 @@ fn h2800_motion_distance_label(code: u8) -> Option<&'static str> {
     }
 }
 
-fn h2800_motion_distance_code(label: &str) -> anyhow::Result<u8> {
+fn motion_distance_code(label: &str) -> anyhow::Result<u8> {
     match label.trim() {
         "80cm" => Ok(crate::ble::H2800RadarConfig::DISTANCE_80CM),
         "1.5m" => Ok(crate::ble::H2800RadarConfig::DISTANCE_150CM),
-        other => anyhow::bail!("unsupported H2800 motion distance option {other:?}"),
+        other => anyhow::bail!("unsupported motion distance option {other:?}"),
     }
 }
 
-fn h2800_motion_distance_state_topic(device: &ServiceDevice) -> String {
+fn motion_distance_state_topic(device: &ServiceDevice) -> String {
     format!("gv2mqtt/{}/notify-motion-distance", topic_safe_id(device))
 }
 
-pub struct H2800MotionDistanceSelect {
+pub struct MotionDistanceSelect {
     select: SelectConfig,
     device_id: String,
     state: StateHandle,
 }
 
-impl H2800MotionDistanceSelect {
+impl MotionDistanceSelect {
     pub fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Self> {
         let id = topic_safe_id(device);
         let command_topic = instantiate_route(SET_MOTION_DISTANCE_ROUTE, &[("id", &id)])?;
-        let state_topic = h2800_motion_distance_state_topic(device);
+        let state_topic = motion_distance_state_topic(device);
         let unique_id = format!("gv2mqtt-{id}-motion-distance");
 
         Ok(Self {
@@ -349,7 +363,7 @@ impl H2800MotionDistanceSelect {
                 },
                 command_topic,
                 state_topic,
-                options: H2800_MOTION_DISTANCE_OPTIONS
+                options: MOTION_DISTANCE_OPTIONS
                     .iter()
                     .map(|s| (*s).to_string())
                     .collect(),
@@ -361,14 +375,14 @@ impl H2800MotionDistanceSelect {
 }
 
 #[async_trait::async_trait]
-impl EntityInstance for H2800MotionDistanceSelect {
+impl EntityInstance for MotionDistanceSelect {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.select.publish(state, client).await
     }
 
     #[cfg(test)]
-    fn unique_id(&self) -> Option<&str> {
-        Some(&self.select.base.unique_id)
+    fn unique_id(&self) -> &str {
+        &self.select.base.unique_id
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -381,8 +395,9 @@ impl EntityInstance for H2800MotionDistanceSelect {
         };
 
         if let Some(label) = device
-            .h2800_radar_config
-            .and_then(|cfg| h2800_motion_distance_label(cfg.distance_code))
+            .hardware_settings
+            .radar_config
+            .and_then(|cfg| motion_distance_label(cfg.distance_code))
         {
             client.publish(&self.select.state_topic, label).await?;
         }
@@ -395,17 +410,17 @@ pub async fn mqtt_set_motion_distance(
     Params(IdParameter { id }): Params<IdParameter>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    let code = h2800_motion_distance_code(&option)?;
+    let code = motion_distance_code(&option)?;
     let device = state.resolve_device_for_control(&id).await?;
     state
-        .device_set_h2800_motion_distance(&device, code)
+        .device_set_motion_distance(&device, code)
         .await
         .context("mqtt_set_motion_distance")?;
 
     if let Some(client) = state.get_hass_client().await {
-        if let Some(label) = h2800_motion_distance_label(code) {
+        if let Some(label) = motion_distance_label(code) {
             client
-                .publish(h2800_motion_distance_state_topic(&device), label)
+                .publish(motion_distance_state_topic(&device), label)
                 .await?;
         }
     }
@@ -481,25 +496,25 @@ mod test {
     }
 
     #[test]
-    fn h2800_select_label_maps_round_trip_and_reject_unknown_values() {
-        assert_eq!(h2800_power_memory_label(0), Some("Previous Status"));
-        assert_eq!(h2800_power_memory_label(1), Some("Stay On"));
-        assert_eq!(h2800_power_memory_label(2), Some("Stay Off"));
-        assert_eq!(h2800_power_memory_label(3), None);
+    fn hardware_settings_select_label_maps_round_trip_and_reject_unknown_values() {
+        assert_eq!(power_memory_label(0), Some("Previous Status"));
+        assert_eq!(power_memory_label(1), Some("Stay On"));
+        assert_eq!(power_memory_label(2), Some("Stay Off"));
+        assert_eq!(power_memory_label(3), None);
 
-        assert_eq!(h2800_power_memory_code("Previous Status").unwrap(), 0);
-        assert_eq!(h2800_power_memory_code(" Stay On ").unwrap(), 1);
-        assert_eq!(h2800_power_memory_code("Stay Off").unwrap(), 2);
-        assert!(h2800_power_memory_code("Unknown").is_err());
+        assert_eq!(power_memory_code("Previous Status").unwrap(), 0);
+        assert_eq!(power_memory_code(" Stay On ").unwrap(), 1);
+        assert_eq!(power_memory_code("Stay Off").unwrap(), 2);
+        assert!(power_memory_code("Unknown").is_err());
 
-        assert_eq!(h2800_motion_distance_label(2), Some("80cm"));
-        assert_eq!(h2800_motion_distance_label(3), Some("1.5m"));
-        assert_eq!(h2800_motion_distance_label(0), None);
-        assert_eq!(h2800_motion_distance_label(4), None);
+        assert_eq!(motion_distance_label(2), Some("80cm"));
+        assert_eq!(motion_distance_label(3), Some("1.5m"));
+        assert_eq!(motion_distance_label(0), None);
+        assert_eq!(motion_distance_label(4), None);
 
-        assert_eq!(h2800_motion_distance_code("80cm").unwrap(), 2);
-        assert_eq!(h2800_motion_distance_code(" 1.5m ").unwrap(), 3);
-        assert!(h2800_motion_distance_code("2m").is_err());
-        assert!(h2800_motion_distance_code("").is_err());
+        assert_eq!(motion_distance_code("80cm").unwrap(), 2);
+        assert_eq!(motion_distance_code(" 1.5m ").unwrap(), 3);
+        assert!(motion_distance_code("2m").is_err());
+        assert!(motion_distance_code("").is_err());
     }
 }

@@ -163,6 +163,11 @@ impl EntityInstance for EventConfig {
         publish_entity_config("event", state, client, &self.base, self).await
     }
 
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.base.unique_id
+    }
+
     async fn notify_state(&self, _client: &HassClient) -> anyhow::Result<()> {
         // Events are momentary and have no persistent state to publish
         // during the regular notification cycle. Event states are published

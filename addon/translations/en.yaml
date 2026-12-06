@@ -15,6 +15,12 @@ configuration:
     description: >-
       Set to true to show a device as unavailable when Govee reports it
       offline. Cloud-only devices can take up to 15 minutes to change.
+  lan_offline_unavailable:
+    name: Unavailable When LAN Stops Answering
+    description: >-
+      Set to true to show a LAN device as unavailable when it has not
+      answered for about two minutes, such as when its power is cut.
+      Home Assistant cannot control it while it shows unavailable.
   disable_platform_mqtt:
     name: Disable Device Events
     description: >-

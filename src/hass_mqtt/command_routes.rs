@@ -44,6 +44,8 @@ command_routes! {
     FAN_COMMAND_ROUTE = "gv2mqtt/fan/:id/command";
     ENERGY_COUNTER_ROUTE = "gv2mqtt/energy/:id/counter";
     AUTO_STOP_ROUTE = "gv2mqtt/:id/set-auto-stop";
+    SET_PIXELS_ROUTE = "gv2mqtt/:id/set-pixels";
+    SET_GROUP_WHITE_ROUTE = "gv2mqtt/:id/set-group-white";
     SET_POWER_MEMORY_ROUTE = "gv2mqtt/:id/set-power-memory";
     SET_BRIGHTNESS_PREF_ROUTE = "gv2mqtt/:id/set-brightness-pref";
     ONETAP_ADJUST_ROUTE = "gv2mqtt/:id/onetap-adjust";
