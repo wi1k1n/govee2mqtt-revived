@@ -1,3 +1,4 @@
+pub mod account_login;
 pub mod coordinator;
 pub mod device;
 pub mod diagnostics;

@@ -1,7 +1,7 @@
 use crate::ble::{
-    H2800RadarConfig, NotifyElementState, NotifyEnergyMonitoring, NotifyHumidifierNightlightParams,
-    NotifyKettleBaseStatus, NotifyKettleHeatingState, NotifyKettleKeepWarm, NotifyZoneState,
-    ZoneToggle,
+    ButtonIndicatorConfig, H2800RadarConfig, LightModeReport, NotifyElementState,
+    NotifyEnergyMonitoring, NotifyHumidifierNightlightParams, NotifyKettleBaseStatus,
+    NotifyKettleHeatingState, NotifyKettleKeepWarm, NotifyZoneState, ZoneToggle,
 };
 use crate::commands::serve::POLL_INTERVAL;
 use crate::lan_api::{DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice};
@@ -17,6 +17,17 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+/// How long after the bridge sets or clears a scene a status report may still
+/// describe the light as it was before. Shorter than
+/// `State::MODE_CHANGE_SETTLE`, so that the status asked for after the light
+/// announces the change is not skipped as well.
+const SCENE_COMMAND_SETTLE: Duration = Duration::from_secs(2);
+
+/// The mode a light reports (`aa 05 15`) while it shows a solid colour or
+/// colour temperature. Seen on the H2800, H607C and H7020.
+const SOLID_COLOUR_MODE: u8 = 0x15;
 
 /// Devices the user asks us not to control over AWS IoT, listed by model
 /// (such as H6159) or device ID, separated by commas. Some older lights
@@ -30,6 +41,9 @@ fn brightness_report_range(sku: &str) -> Option<(u32, u32)> {
     match sku {
         // wez/govee2mqtt#756: 1% reads as 20, 50% as 136, 100% as 254
         "H6104" => Some((20, 254)),
+        // Reads 50% as 136 and 100% as 254, the same as the H6104. Found in
+        // lasswellt/govee-homeassistant (issue 307)
+        "H6054" => Some((20, 254)),
         _ => None,
     }
 }
@@ -45,13 +59,6 @@ pub(crate) fn reported_brightness_percent(sku: &str, reported: u32) -> u8 {
         }
         _ => reported as u8,
     }
-}
-
-/// Models that the Platform API accepts colour commands for and then ignores,
-/// so those commands, and no others, are sent over AWS IoT
-fn color_needs_iot(sku: &str) -> bool {
-    // fleshinachair/govee2mqtt-revived#13
-    sku == "H6104"
 }
 
 fn is_listed_device(list: &str, sku: &str, id: &str) -> bool {
@@ -179,10 +186,12 @@ pub struct HardwareSettingsState {
     pub brightness_pref: Option<u8>,
     /// True once `brightness_pref` has been confirmed by an IoT `aa 4b` report
     pub brightness_pref_confirmed: bool,
-    /// Physical button indicator LED state (`aa 48` / `33 48`)
-    pub button_indicator: Option<bool>,
+    /// Physical button indicator LED config (`aa 48` / `33 48`), including opaque schedule bytes
+    pub button_indicator: Option<ButtonIndicatorConfig>,
     /// True once `button_indicator` has been confirmed by an IoT `aa 48` report
     pub button_indicator_confirmed: bool,
+    /// Monotonic counter incremented on every `aa 48` IoT readback (not on local writes)
+    pub button_indicator_read_seq: u64,
     /// H2800 Motion Mode / mmWave radar config (`aa 47 01` / `33 47 01`)
     pub radar_config: Option<H2800RadarConfig>,
     /// True once `radar_config` has been confirmed by an IoT `aa 47 01` report
@@ -266,12 +275,26 @@ pub struct Device {
 
     pub last_polled: Option<DateTime<Utc>>,
 
-    /// The scene the bridge last applied to this device. Govee never reports the
-    /// live scene, so this is the bridge's own record. Cleared only when the bridge
-    /// itself sets a solid color/temperature (see the command paths in state.rs).
+    /// How many times the light has announced a change of mode
+    mode_change_count: u64,
+
+    /// The scene this device is believed to be playing: the one the bridge last
+    /// applied, or the one a light named in an IoT status report (see
+    /// `set_reported_light_mode`). Lights that send no such report leave this as
+    /// the bridge's own record, cleared when the bridge itself sets a solid
+    /// color/temperature (see the command paths in state.rs).
     active_scene: Option<String>,
     /// Cached scene catalog to avoid repeated API calls during state notifications
     scene_catalog_cache: Option<SceneCatalogCache>,
+    /// The scenes of the catalog, by the code a light reports while playing one
+    scene_names_by_code: HashMap<u16, String>,
+    /// Whether `active_scene` was named by the light, not set by the bridge
+    scene_from_report: bool,
+    /// What the light last said it is showing, kept for a catalog that loads
+    /// later. A scene command from the bridge discards it.
+    reported_light_mode: Option<LightModeReport>,
+    /// When the bridge last set or cleared the scene itself
+    scene_commanded: Option<Instant>,
 
     /// Sensitivity applied the next time a `Music:` effect is selected.
     ///
@@ -407,6 +430,12 @@ impl EnergyCounterState {
 
 const ENERGY_MONITORING_POLL_INTERVAL: chrono::Duration = chrono::Duration::seconds(60);
 const PT_REAL_STATUS_POLL_INTERVAL: chrono::Duration = chrono::Duration::seconds(300);
+/// How long a motion settings (`aa 47 01`) readback is trusted before a write
+/// from Home Assistant reads the frame again. A change made in the Govee app
+/// over Bluetooth never reaches the bridge, so this bounds how old a copy can
+/// be written back. Each bridge write is confirmed by a readback, so a burst of
+/// edits stays inside the window and does not wait.
+const RADAR_CONFIG_FRESH_FOR: chrono::Duration = chrono::Duration::seconds(60);
 
 /// How long a LAN device may go without answering before it counts as gone.
 /// It is asked about every 30 seconds, so one lost reply is not enough.
@@ -560,12 +589,37 @@ impl Device {
         self.lan_device.as_ref().map(|device| device.ip)
     }
 
+    /// Records that the light announced a change of mode, and returns the
+    /// running count, so that only the last of a burst is followed up.
+    pub fn note_mode_change(&mut self) -> u64 {
+        self.mode_change_count = self.mode_change_count.wrapping_add(1);
+        self.mode_change_count
+    }
+
+    pub fn mode_change_count(&self) -> u64 {
+        self.mode_change_count
+    }
+
     pub fn set_last_polled(&mut self) {
         self.last_polled.replace(Utc::now());
     }
 
     pub fn set_element_state(&mut self, params: NotifyElementState) {
         self.element_state.replace(params);
+    }
+
+    /// Record a main/halo command as sent, so that a status packet arriving
+    /// before the device's own `aa 30` report does not republish the old
+    /// value. Without a reported state there is nothing to amend: the other
+    /// element's state is unknown, and inventing it would be worse.
+    pub fn set_element_toggle(&mut self, element: u8, on: bool) {
+        if let Some(state) = self.element_state.as_mut() {
+            match element {
+                0 => state.main = on,
+                1 => state.background = on,
+                _ => {}
+            }
+        }
     }
 
     pub fn set_zone_state(&mut self, zones: NotifyZoneState) {
@@ -622,14 +676,18 @@ impl Device {
         self.hardware_settings.brightness_pref_confirmed = true;
     }
 
-    pub fn set_button_indicator(&mut self, on: bool) {
-        self.hardware_settings.button_indicator.replace(on);
+    pub fn set_button_indicator(&mut self, cfg: ButtonIndicatorConfig) {
+        self.hardware_settings.button_indicator.replace(cfg);
         self.hardware_settings.button_indicator_confirmed = false;
     }
 
-    pub fn set_button_indicator_from_iot(&mut self, on: bool) {
-        self.hardware_settings.button_indicator.replace(on);
+    pub fn set_button_indicator_from_iot(&mut self, cfg: ButtonIndicatorConfig) {
+        self.hardware_settings.button_indicator.replace(cfg);
         self.hardware_settings.button_indicator_confirmed = true;
+        self.hardware_settings.button_indicator_read_seq = self
+            .hardware_settings
+            .button_indicator_read_seq
+            .wrapping_add(1);
     }
 
     pub fn set_radar_config(&mut self, cfg: H2800RadarConfig) {
@@ -735,6 +793,19 @@ impl Device {
             .is_some_and(|info| info.entry.device_topic().is_ok())
     }
 
+    /// AWS IoT can read this device's `ptReal` registers (`aa ...` queries
+    /// and change-ACK readbacks). Reads are not control, so devices listed in
+    /// `GOVEE_NO_IOT_CONTROL` keep them.
+    pub fn pt_real_readable(&self) -> bool {
+        self.has_iot_topic()
+    }
+
+    /// A `ptReal` write has a transport: LAN, or AWS IoT unless the device
+    /// is listed in `GOVEE_NO_IOT_CONTROL`.
+    pub fn pt_real_writable(&self) -> bool {
+        self.lan_device.is_some() || (self.has_iot_topic() && self.iot_api_supported())
+    }
+
     pub fn energy_monitoring_poll_due(&self) -> bool {
         self.last_energy_monitoring_poll
             .is_none_or(|last| Utc::now() - last >= ENERGY_MONITORING_POLL_INTERVAL)
@@ -756,7 +827,7 @@ impl Device {
     pub fn radar_config_refresh_due(&self) -> bool {
         self.hardware_settings
             .radar_config_read_at
-            .is_none_or(|last| Utc::now() - last >= PT_REAL_STATUS_POLL_INTERVAL)
+            .is_none_or(|last| Utc::now() - last >= RADAR_CONFIG_FRESH_FOR)
     }
 
     /// Discards the energy monitoring readings once they are too old
@@ -1070,6 +1141,83 @@ impl Device {
     /// and by `clear_scene_if_light_powered_off` when the device reports the light off.
     pub fn set_active_scene(&mut self, scene: Option<&str>) {
         self.active_scene = scene.map(|s| s.to_string());
+        self.scene_from_report = false;
+        self.reported_light_mode = None;
+        self.scene_commanded = Some(Instant::now());
+    }
+
+    /// Stores which scene each reported code stands for, and names the scene
+    /// of a report that arrived before the first catalog did. A refreshed
+    /// catalog does not bring an old report back.
+    pub fn set_scene_names_by_code(&mut self, names: HashMap<u16, String>) {
+        let first = self.scene_names_by_code.is_empty();
+        self.scene_names_by_code = names;
+        if !first {
+            return;
+        }
+        if let Some(report) = self.reported_light_mode {
+            self.apply_light_mode_report(report);
+        }
+    }
+
+    /// Takes the scene from what a light says it is showing, so that a scene
+    /// picked in the Govee app is known here too.
+    ///
+    /// A status report can be older than a command the bridge has just sent,
+    /// so a report that closely follows one is skipped. The light announces
+    /// the change that the command made, and the status asked for then (see
+    /// `State::request_status_after_mode_change`) arrives after this window.
+    pub fn set_reported_light_mode(&mut self, report: LightModeReport) {
+        let just_commanded = self
+            .scene_commanded
+            .is_some_and(|at| at.elapsed() < SCENE_COMMAND_SETTLE);
+        if just_commanded {
+            return;
+        }
+        self.reported_light_mode = Some(report);
+        self.apply_light_mode_report(report);
+    }
+
+    fn apply_light_mode_report(&mut self, report: LightModeReport) {
+        match report {
+            LightModeReport::Scene(code) => match self.scene_names_by_code.get(&code).cloned() {
+                Some(name) => {
+                    self.active_scene = Some(name);
+                    self.scene_from_report = true;
+                }
+                // Not in this model's catalog, or the model reports its scenes
+                // some other way. A scene the bridge set stays, as a light
+                // reports a code of its own for those. A scene named from an
+                // earlier report is over.
+                None => {
+                    log::debug!("{self} reports scene code {code}, which has no known name");
+                    if self.scene_from_report {
+                        self.forget_reported_scene();
+                    }
+                }
+            },
+            LightModeReport::Other(mode) => {
+                if self.scene_from_report {
+                    self.forget_reported_scene();
+                    return;
+                }
+                // For a scene the bridge set, only the mode known to mean a
+                // solid colour ends it: what other models report while
+                // playing such a scene has not been seen. Music modes, DIY
+                // scenes and snapshots have no code and are left alone.
+                let playing_catalog_scene = self.active_scene.as_ref().is_some_and(|active| {
+                    self.scene_names_by_code.values().any(|name| name == active)
+                });
+                if mode == SOLID_COLOUR_MODE && playing_catalog_scene {
+                    self.active_scene = None;
+                }
+            }
+        }
+    }
+
+    fn forget_reported_scene(&mut self) {
+        self.active_scene = None;
+        self.scene_from_report = false;
     }
 
     /// Sensitivity to apply on the next `Music:` effect selection. The fallback
@@ -1112,8 +1260,11 @@ impl Device {
     /// moves it off the scene.
     fn clear_scene_if_light_powered_off(&mut self, source_state: Option<DeviceState>) {
         let is_light_off = source_state.map(|s| s.light_on.unwrap_or(s.on)) == Some(false);
-        if self.active_scene.is_some() && is_light_off {
+        if is_light_off {
             self.active_scene.take();
+            self.scene_from_report = false;
+            // A light goes on reporting its last scene while it is off
+            self.reported_light_mode.take();
         }
     }
 
@@ -1299,26 +1450,10 @@ impl Device {
                 .any(|entry| entry.trim().to_lowercase() == name.to_lowercase())
     }
 
-    /// The user asked for this device not to be controlled over AWS IoT
-    fn declines_iot_control(&self) -> bool {
-        std::env::var(NO_IOT_CONTROL_ENV_VAR)
-            .is_ok_and(|list| is_listed_device(&list, &self.sku, &self.id))
-    }
-
-    /// The `ptReal` frames that set this colour, for models that ignore the
-    /// usual AWS IoT colour command as well as the Platform API's
-    pub fn iot_color_frames(&self, r: u8, g: u8, b: u8) -> Option<Vec<String>> {
-        // fleshinachair/govee2mqtt-revived#13
-        (self.sku == "H6104").then(|| crate::ble::power_on_and_mode_color_frames(r, g, b))
-    }
-
-    /// Whether to send colour and colour temperature over AWS IoT
-    pub fn iot_color_supported(&self) -> bool {
-        self.iot_api_supported() || (color_needs_iot(&self.sku) && !self.declines_iot_control())
-    }
-
     pub fn iot_api_supported(&self) -> bool {
-        if self.declines_iot_control() {
+        if std::env::var(NO_IOT_CONTROL_ENV_VAR)
+            .is_ok_and(|list| is_listed_device(&list, &self.sku, &self.id))
+        {
             return false;
         }
 
@@ -1359,6 +1494,12 @@ impl Device {
         self.undoc_device_info
             .as_ref()
             .map(|info| info.entry.device_ext.device_settings.wifi_name.is_none())
+    }
+
+    /// A group made in the Govee app, which only the Platform API lists. Govee
+    /// reports no status for one, over any route.
+    pub fn is_group(&self) -> bool {
+        matches!(self.sku.as_str(), "GeneralGroup" | "SameModeGroup")
     }
 
     pub fn is_controllable(&self) -> bool {
@@ -1465,6 +1606,18 @@ impl Device {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn radar_config_refresh_due_after_a_minute() {
+        let mut device = super::Device::new("H2800", "AA:BB:CC:DD:EE:FF:11:22");
+        assert!(device.radar_config_refresh_due());
+        device.hardware_settings.radar_config_read_at =
+            Some(super::Utc::now() - chrono::Duration::seconds(50));
+        assert!(!device.radar_config_refresh_due());
+        device.hardware_settings.radar_config_read_at =
+            Some(super::Utc::now() - chrono::Duration::seconds(70));
+        assert!(device.radar_config_refresh_due());
+    }
+
     fn power_state(value: u32) -> HttpDeviceState {
         serde_json::from_value(serde_json::json!({
             "sku": "H605C",
@@ -1477,40 +1630,47 @@ mod test {
         .unwrap()
     }
 
-    /// fleshinachair/govee2mqtt-revived#13: the strip ignores colour sent
-    /// through the Platform API. Power and brightness work, so stay there.
+    /// A main/halo command updates the cached state at once, so a status
+    /// packet that arrives before the `aa 30` report does not flip the
+    /// switch back in Home Assistant.
     #[test]
-    fn h6104_sends_only_color_over_iot() {
-        let strip = Device::new("H6104", "AA:BB:CC:DD:EE:FF:61:04");
-        assert!(strip.iot_color_supported());
-        assert!(!strip.iot_api_supported());
+    fn element_toggle_amends_the_reported_state() {
+        let mut device = Device::new("H1270", "AA:BB:CC:DD:EE:FF:12:70");
 
-        let unknown = Device::new("H9999", "AA:BB:CC:DD:EE:FF:99:99");
-        assert!(!unknown.iot_color_supported());
+        // Nothing reported yet: the other element is unknown, so stay unknown
+        device.set_element_toggle(0, false);
+        assert_eq!(device.element_state, None);
+
+        device.set_element_state(NotifyElementState {
+            main: true,
+            background: true,
+        });
+        device.set_element_toggle(0, false);
+        assert_eq!(
+            device.element_state,
+            Some(NotifyElementState {
+                main: false,
+                background: true
+            })
+        );
+        device.set_element_toggle(1, false);
+        assert_eq!(
+            device.element_state,
+            Some(NotifyElementState {
+                main: false,
+                background: false
+            })
+        );
     }
 
-    /// fleshinachair/govee2mqtt-revived#13: the reporter set red on the strip
-    /// with this frame over Bluetooth and read the colour back
     #[test]
-    fn h6104_color_is_sent_as_its_own_frames() {
-        let frame = |head: &[u8], checksum: u8| {
-            let mut bytes = head.to_vec();
-            bytes.resize(19, 0);
-            bytes.push(checksum);
-            data_encoding::BASE64.encode(&bytes)
-        };
-
-        let strip = Device::new("H6104", "AA:BB:CC:DD:EE:FF:61:04");
-        assert_eq!(
-            strip.iot_color_frames(255, 0, 0),
-            Some(vec![
-                frame(&[0x33, 0x01, 0x01], 0x33),
-                frame(&[0x33, 0x05, 0x02, 0xff], 0xcb),
-            ])
-        );
-
-        let other = Device::new("H6072", "AA:BB:CC:DD:EE:FF:60:72");
-        assert_eq!(other.iot_color_frames(255, 0, 0), None);
+    fn h6054_brightness_is_mapped_like_the_h6104() {
+        // Set 50 reads back 136 and set 100 reads back 254
+        assert_eq!(reported_brightness_percent("H6054", 136), 50);
+        assert_eq!(reported_brightness_percent("H6054", 254), 100);
+        assert_eq!(reported_brightness_percent("H6054", 0), 0);
+        // Other models are left alone
+        assert_eq!(reported_brightness_percent("H6072", 50), 50);
     }
 
     /// wez/govee2mqtt#756, with the reporter's readings
@@ -1641,6 +1801,14 @@ mod test {
         assert!(!group.is_named_in(""));
         assert!(!group.is_named_in(" , "));
         assert!(!group.is_named_in("H6159,14092649"));
+    }
+
+    /// Groups report no status, so the web page says so instead of waiting
+    #[test]
+    fn only_the_groups_made_in_the_app_are_groups() {
+        assert!(Device::new("GeneralGroup", "11263859").is_group());
+        assert!(Device::new("SameModeGroup", "14092648").is_group());
+        assert!(!Device::new("H6006", "AA:BB:CC:DD:EE:FF:11:22").is_group());
     }
 
     #[test]
@@ -1878,6 +2046,175 @@ mod test {
         device.set_active_scene(Some("Aurora"));
         device.set_iot_device_status(animated_frame);
         assert_eq!(device.active_scene_name(), Some("Aurora"));
+    }
+
+    fn light_with_scene_codes() -> Device {
+        let mut device = Device::new("H2800", "AA:BB:CC:DD:EE:FF:42:2A");
+        device.set_scene_names_by_code(HashMap::from([
+            (33305, "Neon City".to_string()),
+            (33309, "Leisure".to_string()),
+        ]));
+        device
+    }
+
+    /// Makes the bridge's last scene command old enough for a status report
+    /// to be believed.
+    fn let_scene_command_settle(device: &mut Device) {
+        device.scene_commanded = Instant::now().checked_sub(SCENE_COMMAND_SETTLE);
+        assert!(
+            device.scene_commanded.is_some(),
+            "the clock is too young to subtract from"
+        );
+    }
+
+    #[test]
+    fn reported_scene_becomes_the_active_scene() {
+        let mut device = light_with_scene_codes();
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        assert_eq!(device.active_scene_name(), Some("Neon City"));
+
+        // The Govee app moves on to another scene, then to a solid colour
+        device.set_reported_light_mode(LightModeReport::Scene(33309));
+        assert_eq!(device.active_scene_name(), Some("Leisure"));
+        device.set_reported_light_mode(LightModeReport::Other(0x15));
+        assert_eq!(device.active_scene_name(), None);
+    }
+
+    #[test]
+    fn unknown_scene_code_changes_nothing() {
+        let mut device = light_with_scene_codes();
+        device.set_active_scene(Some("Leisure"));
+        let_scene_command_settle(&mut device);
+        device.set_reported_light_mode(LightModeReport::Scene(4242));
+        assert_eq!(device.active_scene_name(), Some("Leisure"));
+
+        // A model with no catalog at all
+        let mut device = Device::new("H6000", "AA:BB:CC:DD:EE:FF:42:2A");
+        device.set_active_scene(Some("Aurora"));
+        let_scene_command_settle(&mut device);
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        device.set_reported_light_mode(LightModeReport::Other(0x15));
+        assert_eq!(device.active_scene_name(), Some("Aurora"));
+    }
+
+    /// What a model reports while it plays a scene the bridge set is only
+    /// known for the H2800, so nothing but a solid colour ends such a scene.
+    #[test]
+    fn scene_set_by_the_bridge_survives_reports_that_are_not_understood() {
+        let mut device = light_with_scene_codes();
+        device.set_active_scene(Some("Leisure"));
+        let_scene_command_settle(&mut device);
+
+        // The code an H2800 reports for any scene set through the Platform API
+        device.set_reported_light_mode(LightModeReport::Scene(100));
+        assert_eq!(device.active_scene_name(), Some("Leisure"));
+        device.set_reported_light_mode(LightModeReport::Other(0x0a));
+        assert_eq!(device.active_scene_name(), Some("Leisure"));
+
+        device.set_reported_light_mode(LightModeReport::Other(0x15));
+        assert_eq!(device.active_scene_name(), None);
+    }
+
+    /// A scene named from a report is known to be over once the light
+    /// reports anything else, whether or not that can be named.
+    #[test]
+    fn scene_named_by_the_light_ends_with_the_next_different_report() {
+        let mut device = light_with_scene_codes();
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        device.set_reported_light_mode(LightModeReport::Scene(100));
+        assert_eq!(device.active_scene_name(), None);
+
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        device.set_reported_light_mode(LightModeReport::Other(0x13));
+        assert_eq!(device.active_scene_name(), None);
+
+        // Once the bridge sets a scene, it is the bridge's again
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        device.set_active_scene(Some("Leisure"));
+        let_scene_command_settle(&mut device);
+        device.set_reported_light_mode(LightModeReport::Scene(100));
+        assert_eq!(device.active_scene_name(), Some("Leisure"));
+    }
+
+    /// Music modes, DIY scenes and snapshots are not catalog scenes, and the
+    /// mode a light reports for them must not make the bridge forget them.
+    #[test]
+    fn other_mode_keeps_an_effect_that_has_no_code() {
+        let mut device = light_with_scene_codes();
+        device.set_active_scene(Some("Music: Energic"));
+        let_scene_command_settle(&mut device);
+        device.set_reported_light_mode(LightModeReport::Other(0x13));
+        assert_eq!(device.active_scene_name(), Some("Music: Energic"));
+    }
+
+    /// A status report sent before the bridge's own command arrives after
+    /// it; it must not bring the old scene back or drop the new one.
+    #[test]
+    fn report_right_after_a_scene_command_is_skipped() {
+        let mut device = light_with_scene_codes();
+        device.set_active_scene(Some("Leisure"));
+        device.set_reported_light_mode(LightModeReport::Other(0x15));
+        assert_eq!(device.active_scene_name(), Some("Leisure"));
+
+        device.set_active_scene(None);
+        device.set_reported_light_mode(LightModeReport::Scene(33309));
+        assert_eq!(device.active_scene_name(), None);
+
+        let_scene_command_settle(&mut device);
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        assert_eq!(device.active_scene_name(), Some("Neon City"));
+    }
+
+    #[test]
+    fn report_is_named_once_the_catalog_loads() {
+        let mut device = Device::new("H2800", "AA:BB:CC:DD:EE:FF:42:2A");
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        assert_eq!(device.active_scene_name(), None);
+        device.set_scene_names_by_code(HashMap::from([(33305, "Neon City".to_string())]));
+        assert_eq!(device.active_scene_name(), Some("Neon City"));
+
+        // A scene the bridge set in between is newer than that report
+        let mut device = Device::new("H2800", "AA:BB:CC:DD:EE:FF:42:2A");
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        device.set_active_scene(Some("Leisure"));
+        device.set_scene_names_by_code(HashMap::from([(33305, "Neon City".to_string())]));
+        assert_eq!(device.active_scene_name(), Some("Leisure"));
+    }
+
+    /// The scene reported before the light went off must not come back when
+    /// the catalog is fetched again, as it is after a cache purge.
+    #[test]
+    fn refreshed_catalog_does_not_bring_back_an_old_report() {
+        let off = LanDeviceStatus {
+            on: false,
+            brightness: 0,
+            color: DeviceColor { r: 0, g: 0, b: 0 },
+            color_temperature_kelvin: 0,
+            mode: None,
+        };
+        let names = || HashMap::from([(33305, "Neon City".to_string())]);
+
+        let mut device = light_with_scene_codes();
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        device.set_iot_device_status(off.clone());
+        assert_eq!(device.active_scene_name(), None);
+        device.set_scene_names_by_code(names());
+        assert_eq!(device.active_scene_name(), None);
+
+        // Off before the first catalog arrives
+        let mut device = Device::new("H2800", "AA:BB:CC:DD:EE:FF:42:2A");
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        device.set_iot_device_status(off);
+        device.set_scene_names_by_code(names());
+        assert_eq!(device.active_scene_name(), None);
+
+        // Still on, with a scene the bridge cleared through a path that the
+        // report predates: a refresh leaves that alone too
+        let mut device = light_with_scene_codes();
+        device.set_reported_light_mode(LightModeReport::Scene(33305));
+        device.active_scene = None;
+        device.set_scene_names_by_code(names());
+        assert_eq!(device.active_scene_name(), None);
     }
 
     /// A poll reporting the light OFF unambiguously means no scene is playing, so it

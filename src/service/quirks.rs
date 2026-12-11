@@ -3,6 +3,11 @@ use crate::temperature::TemperatureUnits;
 use once_cell::sync::Lazy;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::time::Duration;
+
+/// Measured on the H607C, H60B0 and H60B2: a colour sent about a second
+/// after the LAN power-on is accepted every time (revived#11).
+const POWER_ON_COLOUR_SETTLE: Duration = Duration::from_millis(1000);
 
 #[allow(unused)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +86,13 @@ pub struct Quirk {
     /// If true, the device applies brightness, colour and effect commands
     /// while staying switched off, so it has to be switched on as well
     pub explicit_power_on: bool,
+    /// Over the LAN, a lamp that was off and whose last mode was a music
+    /// mode or a scene wakes up resuming that mode and drops a colour or
+    /// colour temperature that arrives in the same burst as the power-on
+    /// (fleshinachair/govee2mqtt-revived#11). When set, a command that
+    /// carries a colour for a lamp believed to be off sends the power-on
+    /// first and waits this long before the colour frame.
+    pub power_on_colour_settle: Option<Duration>,
     /// If true, the device exposes 3-zone (`0x36`) and gradient (`0xa3` /
     /// `0x05 0x15`) toggles over local LAN `ptReal` and AWS IoT `ptReal`,
     /// falling back to the Platform API when LAN is absent and IoT is
@@ -117,6 +129,7 @@ impl Quirk {
             show_as_preset_buttons: None,
             energy_monitoring: false,
             explicit_power_on: false,
+            power_on_colour_settle: None,
             zone_toggles: false,
             hardware_settings: false,
         }
@@ -230,6 +243,11 @@ impl Quirk {
         self
     }
 
+    pub fn with_power_on_colour_settle(mut self, settle: Duration) -> Self {
+        self.power_on_colour_settle = Some(settle);
+        self
+    }
+
     pub fn with_zone_toggles(mut self) -> Self {
         self.zone_toggles = true;
         self
@@ -302,6 +320,15 @@ fn load_quirks() -> HashMap<String, Quirk> {
         // never confirmed, so its state is only published after the 5 s
         // confirmation deadline. Otherwise the same as the LAN fallback.
         Quirk::lan_api_capable_light("H60A6", BULB).with_color_temp_range(2700, 6500),
+        // The Platform API lists only power, brightness and scenes for the
+        // H7073, but its AWS IoT status carries a colour, and a tester drove
+        // the colour over IoT (lasswellt/govee-homeassistant, issue 240).
+        // Colour temperature is left out: Govee lists none and no range is
+        // known.
+        Quirk::device("H7073", DeviceType::Light, BULB)
+            .with_rgb()
+            .with_brightness()
+            .with_iot_api_support(true),
         Quirk::lan_api_capable_light("H610A", STRIP),
         // At the time of writing, the metadata
         // returned by Govee is completely bogus for this
@@ -478,8 +505,15 @@ fn load_quirks() -> HashMap<String, Quirk> {
         Quirk::lan_api_capable_light("H6076", FLOOR_LAMP),
         Quirk::lan_api_capable_light("H6078", FLOOR_LAMP),
         Quirk::lan_api_capable_light("H6087", WALL_SCONCE),
-        Quirk::lan_api_capable_light("H60B0", FLOOR_LAMP).with_color_temp_range(2700, 6500),
-        Quirk::lan_api_capable_light("H60B2", FLOOR_LAMP).with_color_temp_range(2700, 6500),
+        // Woken over the LAN with a colour in the same burst, these resume
+        // their last music mode or scene and drop the colour; the same
+        // colour a second later is accepted (fleshinachair/govee2mqtt-revived#11)
+        Quirk::lan_api_capable_light("H60B0", FLOOR_LAMP)
+            .with_color_temp_range(2700, 6500)
+            .with_power_on_colour_settle(POWER_ON_COLOUR_SETTLE),
+        Quirk::lan_api_capable_light("H60B2", FLOOR_LAMP)
+            .with_color_temp_range(2700, 6500)
+            .with_power_on_colour_settle(POWER_ON_COLOUR_SETTLE),
         Quirk::lan_api_capable_light("H610A", STRIP),
         Quirk::lan_api_capable_light("H610B", STRIP),
         Quirk::lan_api_capable_light("H6117", STRIP),
@@ -528,7 +562,10 @@ fn load_quirks() -> HashMap<String, Quirk> {
         Quirk::lan_api_capable_light("H6052", DESK),
         Quirk::lan_api_capable_light("H6063", WALL_SCONCE),
         Quirk::lan_api_capable_light("H6079", FLOOR_LAMP),
-        Quirk::lan_api_capable_light("H607C", FLOOR_LAMP).with_color_temp_range(2200, 6500),
+        // See H60B0: same power-on behaviour (revived#11)
+        Quirk::lan_api_capable_light("H607C", FLOOR_LAMP)
+            .with_color_temp_range(2200, 6500)
+            .with_power_on_colour_settle(POWER_ON_COLOUR_SETTLE),
         Quirk::lan_api_capable_light("H6088", WALL_SCONCE),
         Quirk::lan_api_capable_light("H608D", STRING),
         Quirk::lan_api_capable_light("H60C1", CEILING).with_color_temp_range(2700, 6500),
@@ -618,6 +655,16 @@ mod test {
     }
 
     #[test]
+    fn the_lamps_that_drop_a_colour_on_power_on_get_a_settle_delay() {
+        let settle = |sku| resolve_quirk(sku).and_then(|q| q.power_on_colour_settle);
+        for sku in ["H607C", "H60B0", "H60B2"] {
+            assert_eq!(settle(sku), Some(POWER_ON_COLOUR_SETTLE), "{sku}");
+        }
+        assert_eq!(settle("H61C3"), None);
+        assert_eq!(settle("H7025"), None);
+    }
+
+    #[test]
     fn only_the_h61c3_needs_an_explicit_power_on() {
         let needs = |sku| resolve_quirk(sku).map(|q| q.explicit_power_on);
         assert_eq!(needs("H61C3"), Some(true));
@@ -686,6 +733,16 @@ mod test {
             // ble_only would stop any entity from being created
             assert!(!quirk.ble_only, "{sku}");
         }
+    }
+
+    #[test]
+    fn h7073_gets_colour_over_iot_but_no_colour_temperature() {
+        let quirk = resolve_quirk("H7073").expect("H7073 quirk");
+        assert_eq!(quirk.device_type, DeviceType::Light);
+        assert!(quirk.supports_rgb);
+        assert!(quirk.supports_brightness);
+        assert!(quirk.iot_api_supported);
+        assert_eq!(quirk.color_temp_range, None);
     }
 
     #[test]

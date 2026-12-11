@@ -105,7 +105,6 @@ Govee gives no command for them.
 
 | Feature | Issues |
 |---|---|
-| Choosing the HDMI input on a sync box | [#479](https://github.com/wez/govee2mqtt/issues/479), [#494](https://github.com/wez/govee2mqtt/issues/494), [#513](https://github.com/wez/govee2mqtt/issues/513), [#588](https://github.com/wez/govee2mqtt/issues/588) |
 | Video, game and DreamView modes | [#334](https://github.com/wez/govee2mqtt/issues/334), [#529](https://github.com/wez/govee2mqtt/issues/529), [#611](https://github.com/wez/govee2mqtt/issues/611) |
 | Effect speed and autoplay | [#190](https://github.com/wez/govee2mqtt/issues/190), [#331](https://github.com/wez/govee2mqtt/issues/331) |
 | A climate entity for heaters | [#166](https://github.com/wez/govee2mqtt/issues/166) |

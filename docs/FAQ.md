@@ -60,6 +60,12 @@ integration's options, the birth message topic should be `homeassistant/status`
 When the bridge hears it, the add-on log says
 `Home Assistant status changed: online`.
 
+If that line never appears and you run your own MQTT broker with access rules,
+check that the bridge's broker user may **read** `homeassistant/status` (or your
+discovery prefix followed by `/status`). Write access to `homeassistant/#` is
+not enough, and a broker such as Mosquitto drops the subscription without an
+error ([wez#572](https://github.com/wez/govee2mqtt/issues/572)).
+
 Otherwise this usually means Home Assistant had trouble registering the device entity
 via MQTT. To troubleshoot:
 
@@ -100,11 +106,19 @@ scene name (`None` when no scene is active); its attributes include `category`,
 `index`/`total`, and `next_scene`/`prev_scene`, plus render-ready extras for
 dashboards: `has_active_scene`, `thumbnail`, `hint`, and `is_on`.
 
-Govee's API never reports which scene is live, so the bridge tracks the scene it
-last applied: it keeps that scene through the scene's own color animation and
-clears it when the light is turned off or set to a solid color/temperature. A
-scene set from the Govee app stays unknown until the light is next changed
-through the bridge.
+The bridge tracks the scene it last applied: it keeps that scene through the
+scene's own color animation and clears it when the light is turned off or set to
+a solid color/temperature.
+
+A scene picked in the Govee app shows up too, for a light that reports its scene
+to Govee's cloud. This needs the Govee account login (`GOVEE_EMAIL` and
+`GOVEE_PASSWORD`), and the app must have reached the light through the cloud:
+with the phone's Bluetooth on, the app talks to a nearby light directly and
+nothing is reported. A scene started through Govee's cloud API by something
+other than the bridge, such as a voice assistant or another integration, is not
+named either. It has been confirmed on the H2800 only. On a light that
+does not report its scene, or reports it differently, a scene set from the app
+stays unknown until the light is next changed through the bridge.
 
 These buttons are not in the original `wez/govee2mqtt`; see the
 [release notes](../RELEASE_NOTES.md).

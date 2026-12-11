@@ -1,0 +1,35 @@
+name: Watch Extended
+
+# Mondays: if govee2mqtt-extended has changed, open an issue listing what is new.
+# See scripts/watch-extended.sh.
+
+on:
+  schedule:
+    - cron: "17 7 * * 1"
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "Full commit of the other fork to list from (default: where the last issue stopped)"
+        required: false
+      dry_run:
+        description: "Print the issue instead of creating it"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  report:
+    if: github.repository == 'fleshinachair/govee2mqtt-revived'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: sh scripts/watch-extended.sh
+        env:
+          SINCE: ${{ inputs.since }}
+          DRY_RUN: ${{ inputs.dry_run }}

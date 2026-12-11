@@ -1,17 +1,18 @@
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
 use crate::hass_mqtt::command_routes::{
-    instantiate_route, SET_MODE_SCENE_ROUTE, SET_MOTION_DISTANCE_ROUTE, SET_POWER_MEMORY_ROUTE,
-    SET_WORK_MODE_ROUTE,
+    instantiate_route, SET_HDMI_SOURCE_ROUTE, SET_MODE_SCENE_ROUTE, SET_MOTION_DISTANCE_ROUTE,
+    SET_POWER_MEMORY_ROUTE, SET_WORK_MODE_ROUTE,
 };
 use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
 use crate::hass_mqtt::work_mode::ParsedWorkMode;
+use crate::platform_api::{HttpDeviceInfo, HDMI_SOURCE_INSTANCE};
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, topic_safe_id, HassClient, IdParameter};
 use crate::service::state::StateHandle;
 use anyhow::Context;
 use mosquitto_rs::router::{Params, Payload, State};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value as JsonValue};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct SelectConfig {
@@ -187,6 +188,104 @@ impl EntityInstance for SceneModeSelect {
 
         Ok(())
     }
+}
+
+/// Which HDMI input of a sync box is chosen. The Platform API names each input
+/// and reports the chosen one as the value that goes with its name.
+pub struct HdmiSourceSelect {
+    select: SelectConfig,
+    inputs: Vec<(String, JsonValue)>,
+    device_id: String,
+    state: StateHandle,
+}
+
+impl HdmiSourceSelect {
+    /// `None` for a device that has no HDMI input to choose
+    pub fn new(device: &ServiceDevice, info: &HttpDeviceInfo, state: &StateHandle) -> Option<Self> {
+        let (_, inputs) = info.hdmi_source_inputs()?;
+        let id = topic_safe_id(device);
+        let command_topic = instantiate_route(SET_HDMI_SOURCE_ROUTE, &[("id", &id)]).ok()?;
+
+        Some(Self {
+            select: SelectConfig {
+                base: EntityConfig {
+                    availability_topic: availability_topic(),
+                    name: Some("HDMI Input".to_string()),
+                    device_class: None,
+                    origin: Origin::default(),
+                    device: Device::for_device(device),
+                    unique_id: format!("gv2mqtt-{id}-hdmiSource"),
+                    entity_category: None,
+                    icon: Some("mdi:video-input-hdmi".to_string()),
+                },
+                command_topic,
+                state_topic: format!("gv2mqtt/{id}/notify-hdmi-source"),
+                options: inputs.iter().map(|(name, _)| name.clone()).collect(),
+            },
+            inputs,
+            device_id: device.id.to_string(),
+            state: state.clone(),
+        })
+    }
+}
+
+/// The input Govee reports as chosen, if it is one of the inputs listed. Govee
+/// answers with an empty string while a device is offline or has not said.
+fn chosen_hdmi_input<'a>(
+    inputs: &'a [(String, JsonValue)],
+    reported: &JsonValue,
+) -> Option<&'a str> {
+    let value = reported.pointer("/value").unwrap_or(reported);
+    inputs
+        .iter()
+        .find(|(_, input)| input == value)
+        .map(|(name, _)| name.as_str())
+}
+
+#[async_trait::async_trait]
+impl EntityInstance for HdmiSourceSelect {
+    async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
+        self.select.publish(state, client).await
+    }
+
+    #[cfg(test)]
+    fn unique_id(&self) -> &str {
+        &self.select.base.unique_id
+    }
+
+    async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
+        let Some(device) = self.state.device_by_id(&self.device_id).await else {
+            log::warn!(
+                "Device {} not found in state, skipping notify",
+                self.device_id
+            );
+            return Ok(());
+        };
+
+        // Nothing is published until Govee says which input is chosen, so that
+        // an unknown input does not show as a made-up one
+        if let Some(cap) = device.get_state_capability_by_instance(HDMI_SOURCE_INSTANCE) {
+            if let Some(name) = chosen_hdmi_input(&self.inputs, &cap.state) {
+                client.publish(&self.select.state_topic, name).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn mqtt_set_hdmi_source(
+    Payload(input): Payload<String>,
+    Params(IdParameter { id }): Params<IdParameter>,
+    State(state): State<StateHandle>,
+) -> anyhow::Result<()> {
+    let device = state.resolve_device_for_control(&id).await?;
+
+    state
+        .device_set_hdmi_source(&device, &input)
+        .await
+        .context("mqtt_set_hdmi_source: state.device_set_hdmi_source")?;
+
+    Ok(())
 }
 
 pub async fn mqtt_set_mode_scene(
@@ -444,6 +543,83 @@ mod test {
 
     fn empty_state() -> StateHandle {
         std::sync::Arc::new(crate::service::state::State::new())
+    }
+
+    fn sync_box_inputs() -> Vec<(String, JsonValue)> {
+        (1..=4)
+            .map(|port| (format!("HDMI {port}"), json!(port)))
+            .collect()
+    }
+
+    /// Govee reports the chosen input as the value that goes with its name
+    #[test]
+    fn the_chosen_hdmi_input_is_found_by_its_value() {
+        let inputs = sync_box_inputs();
+        assert_eq!(
+            chosen_hdmi_input(&inputs, &json!({"value": 2})),
+            Some("HDMI 2")
+        );
+        assert_eq!(chosen_hdmi_input(&inputs, &json!(4)), Some("HDMI 4"));
+    }
+
+    /// An offline box answers with an empty string, and a port that is not
+    /// listed is not guessed at
+    #[test]
+    fn an_unknown_hdmi_input_is_not_made_up() {
+        let inputs = sync_box_inputs();
+        assert_eq!(chosen_hdmi_input(&inputs, &json!({"value": ""})), None);
+        assert_eq!(chosen_hdmi_input(&inputs, &json!({"value": 9})), None);
+        assert_eq!(chosen_hdmi_input(&inputs, &JsonValue::Null), None);
+    }
+
+    /// `hass.rs` only subscribes to `SET_HDMI_SOURCE_ROUTE`
+    #[test]
+    fn hdmi_select_lists_the_inputs_and_uses_the_registered_route() {
+        let device = test_device();
+        let info: HttpDeviceInfo = crate::platform_api::from_json(
+            json!({
+                "sku": SKU,
+                "device": DEVICE_ID,
+                "type": "devices.types.light",
+                "capabilities": [{
+                    "type": "devices.capabilities.mode",
+                    "instance": "hdmiSource",
+                    "parameters": {"dataType": "ENUM", "options": [
+                        {"name": "HDMI 1", "value": 1},
+                        {"name": "HDMI 2", "value": 2}
+                    ]}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let select = HdmiSourceSelect::new(&device, &info, &empty_state())
+            .expect("a device with HDMI inputs gets a select");
+
+        let id = topic_safe_id(&device);
+        assert_eq!(
+            select.select.command_topic.as_str(),
+            format!("gv2mqtt/{id}/set-hdmi-source")
+        );
+        assert_eq!(select.select.options, ["HDMI 1", "HDMI 2"]);
+        assert_eq!(
+            select.select.base.unique_id,
+            format!("gv2mqtt-{id}-hdmiSource")
+        );
+    }
+
+    /// A device with no HDMI inputs gets no select
+    #[test]
+    fn no_hdmi_inputs_no_select() {
+        let device = test_device();
+        let info = HttpDeviceInfo {
+            sku: SKU.to_string(),
+            device: DEVICE_ID.to_string(),
+            device_name: "Test".to_string(),
+            device_type: crate::platform_api::DeviceType::Light,
+            capabilities: vec![],
+        };
+        assert!(HdmiSourceSelect::new(&device, &info, &empty_state()).is_none());
     }
 
     /// `hass.rs` only subscribes to `SET_WORK_MODE_ROUTE`.

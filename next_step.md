@@ -15,7 +15,91 @@ mappings come from reading issue text and code, not from reproducing bugs.
 
 ---
 
-## Status: twenty-seventh pre-release
+## Status: thirty-fifth pre-release
+
+On 2026-12-10: sync boxes get an HDMI Input select (wez#479, wez#588; untried on a
+real box); the H7171 kettle's repeated `sta` key no longer drops its cloud
+status; H6054 brightness mapped as the H6104's; H7073 colour quirk. Ideas still
+unbuilt from lasswellt/govee-homeassistant: H60A6 LAN power-off reboot on
+firmware 1.00.48, H605B/H6099/H66A0 DreamView quirks, H2A41 movie mode (no
+evidence). Open: fork #18, #23, #25, #26.
+
+---
+
+## Earlier status: thirty-fourth pre-release
+
+On 2026-12-10: the Status sensor no longer publishes the times a device was read,
+which made Home Assistant store a new set of attributes on every poll
+(wez#758); merged fork #27 (H1270 switches flipping back). Open: fork #18 (H2800
+settings and radar, changes asked for), fork #23 (H2800 segment colors, held
+until #18 is in), fork #25 and #26 (waiting for the reporters).
+
+---
+
+## Earlier status: thirty-third pre-release
+
+On 2026-12-09: the tile beside a name on the web page switches the device on
+and off (suggested in fork #25). Open: fork #18 (H2800 settings and radar,
+changes asked for), fork #23 (H2800 segment colors, held until #18 is in), fork
+#12 and #26 (waiting for the reporters), fork #25 (waiting for the test
+version).
+
+---
+
+## Earlier status: thirty-second pre-release
+
+On 2026-12-09: web page labels Bluetooth-only devices and groups and shows a
+colour temperature in the tile; the problem report and startup log describe a
+Bluetooth-only device as the bridge sees it (fork #25). Open: fork #18 (H2800
+settings and radar, changes asked for), fork #23 (H2800 segment colors, held
+until #18 is in), fork #12 and #26 (waiting for the reporters), fork #25
+(waiting for the test version).
+
+---
+
+## Earlier status: thirty-first pre-release
+
+On 2026-12-09: Govee began answering the scene list of group devices with
+`"msg": null` (wez#760); the reply is now read, and a failed scene list no
+longer drops the rest of the device. Open: fork #18 (H2800 settings and radar,
+changes asked for), fork #23 (H2800 segment colors, held until #18 is in), fork
+#12 (waiting for the reporter), fork #25 (waiting for the test version).
+
+---
+
+## Earlier status: thirtieth pre-release
+
+On 2026-12-08: merged fork #21 and #22 (H2800 scene code 0; scene parameters over
+LAN), and preferred Govee's own key for translated option names (wez#645). Added
+a weekly list of what is new in govee2mqtt-extended
+(`scripts/watch-extended.sh`). Open: fork #18 (H2800 settings and radar, changes
+asked for), fork #23 (H2800 segment colors, held until #18 is in), fork #12
+(waiting for the reporter).
+
+---
+
+## Earlier status: twenty-ninth pre-release
+
+On 2026-12-07: merged fork #19 (scene picked in the Govee app; confirmed on the
+H2800 only) and fork #20 (2FA code entered on the web page; its author is to try
+it through Home Assistant ingress). Open: fork #18 (H2800 settings and radar,
+changes asked for), fork #12 (waiting for the reporter).
+
+---
+
+## Earlier status: twenty-eighth pre-release
+
+On 2026-12-07: merged fork #17 (H607C, H60B0, H60B2 color after power-on) and
+removed the H6104 color trials, which the strip ignores over AWS IoT (fork #13,
+closed). Confirmed by testers: the H1250 switches (fork #16, closed) and the
+late-added lamp (fork #14, closed). Open: fork #18 (H2800 settings and radar,
+changes asked for), fork #19 (scene picked in the Govee app, to review), fork
+#12 (waiting for the reporter). A debug build is reported to fail on a
+`supportEnc` field in `deviceSettings`; release builds are not affected.
+
+---
+
+## Earlier status: twenty-seventh pre-release
 
 On 2026-12-05: H6104 color is sent as the strip's own `33 05 02` frame over AWS
 IoT `ptReal`, after a power frame, as a trial; waiting for the reporter (fork
@@ -665,8 +749,10 @@ Neither Phase 1 nor a clean Phase 2a PR resolves these. Each needs a test.
   re-login could demand a new emailed code.
 - [x] #702 (account lockout): covered by the #703 port and the #536 fallback.
   Not reproduced.
-- [ ] The add-on 2FA flow needs a restart within about 15 minutes. Consider a
-  better one.
+- [x] The add-on 2FA flow needed a restart within about 15 minutes. The code
+  is now entered on the web page, with no restart. Run once against a real
+  account on 2026-12-07 (standalone, port 8057); not yet through Home Assistant
+  ingress.
 
 ### 3c. LAN
 

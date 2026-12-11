@@ -78,14 +78,35 @@ For those who want the full picture:
   new value optimistically as unconfirmed so Home Assistant updates immediately;
   when AWS IoT is configured, the bridge keeps asking IoT for confirmation
   (every 300 s until an IoT status or readback reports the register), so a lost
-  datagram or unpowered light bar is corrected once it comes back online.
-  Without AWS IoT configured, the zone, gradient, power-off memory, ambient
-  brightness preference, and button indicator entities remain `unknown` in Home
-  Assistant until set from Home Assistant. The H2800 motion radar entities
-  (`Motion Mode`, `Motion Distance`, and `Motion Timeout`) require AWS IoT so
-  the bridge can read back the full `aa 47 01` frame (user schedule and
-  unit-specific firmware bytes) before writing, and are omitted in LAN-only
-  setups.
+  datagram or unpowered light bar is corrected once it comes back online. These
+  reads also happen for devices listed in `GOVEE_NO_IOT_CONTROL`; only writes
+  stay off AWS IoT for them.
+- **H2800 settings without AWS IoT:** the zone, gradient, power-off memory, and
+  ambient brightness preference entities remain `unknown` in Home Assistant
+  until set from Home Assistant. `Button Indicator` and the motion entities
+  (`Motion Mode`, `Motion Distance`, and `Motion Timeout`) are not offered:
+  their registers also hold settings saved by the Govee app (the indicator
+  schedule, and the motion schedule with the weekday of its next activation),
+  and the bridge writes them only after reading them over AWS IoT. Until the
+  first readback arrives, a change to them is refused with "retry shortly".
+- **H2800 changes made in the Govee app over Bluetooth:** when the phone is
+  close enough to talk to the light bar over Bluetooth, the app writes to it
+  directly and nothing reaches AWS IoT, so Home Assistant keeps showing the old
+  value until the bridge next reads that setting (a status push, its own write,
+  or a restart). Changes the app sends over Wi-Fi are announced over AWS IoT,
+  and the bridge reads them back within a few seconds. This matters most for
+  writes from Home Assistant, which start from the bridge's copy:
+  - A motion change rewrites the whole `aa 47 01` frame. The bridge reads it
+    again first when its copy is more than 60 s old. When the copy is newer,
+    or the new read gets no answer within 2 s, the copy is written, so a
+    schedule changed over Bluetooth in the meantime is overwritten.
+  - `Button Indicator` always writes from its last read copy, so an indicator
+    schedule changed over Bluetooth since then is overwritten.
+- **Brief flicker after a settings change:** a reply to an earlier query can
+  arrive after a newer value and show the old value for a moment (for example
+  80, then 100, then 80 again). The readback that follows the change corrects
+  it. Govee's replies carry nothing that ties them to a request, so the bridge
+  cannot tell such a late reply from a real change.
 
 See [Configuration → LAN API Control](CONFIG.md#lan-api-control) for all
 available settings.

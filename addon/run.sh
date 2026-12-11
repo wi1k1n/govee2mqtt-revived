@@ -69,10 +69,6 @@ if bashio::config.has_value govee_password ; then
   export GOVEE_PASSWORD="$(bashio::config govee_password)"
 fi
 
-if bashio::config.has_value govee_2fa_code ; then
-  export GOVEE_2FA_CODE="$(bashio::config govee_2fa_code)"
-fi
-
 if bashio::config.has_value govee_api_key ; then
   export GOVEE_API_KEY="$(bashio::config govee_api_key)"
 fi

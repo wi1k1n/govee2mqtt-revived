@@ -151,7 +151,52 @@ pub struct AccountDevices {
 struct TwoFactorLoginError {
     status: u64,
     code_was_set: bool,
+    prompt: TwoFactorPrompt,
     message: &'static str,
+}
+
+/// Why a sign-in needs a verification code from the user.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+// Each says what became of the code, so the shared word is the point
+#[allow(clippy::enum_variant_names)]
+pub enum TwoFactorPrompt {
+    /// Govee was asked to email a code
+    CodeSent,
+    /// A code is needed, and no email is known to be on its way
+    CodeNotSent,
+    /// The code that was tried is wrong, expired, or from another sign-in
+    CodeRejected,
+}
+
+/// Whether a sign-in failed only because Govee wants a verification code,
+/// and if so, where that stands. Tells nothing else about the failure, so
+/// the result is safe to show.
+pub fn two_factor_prompt(err: &anyhow::Error) -> Option<TwoFactorPrompt> {
+    err.chain().find_map(|cause| {
+        if let Some(two_factor) = cause.downcast_ref::<TwoFactorLoginError>() {
+            return Some(two_factor.prompt);
+        }
+        // NoCacheError::source skips the error it wraps
+        cause
+            .downcast_ref::<NoCacheError>()
+            .and_then(|wrapped| two_factor_prompt(&wrapped.0))
+    })
+}
+
+/// A sign-in failure of the kind Govee's 454 and 455 produce
+#[cfg(test)]
+pub(crate) fn two_factor_error_for_test(prompt: TwoFactorPrompt) -> anyhow::Error {
+    NoCacheError(
+        TwoFactorLoginError {
+            status: 454,
+            code_was_set: prompt == TwoFactorPrompt::CodeRejected,
+            prompt,
+            message: "2FA required",
+        }
+        .into(),
+    )
+    .into()
 }
 
 /// A verification request that failed *without* proving the email was not sent:
@@ -305,40 +350,58 @@ async fn read_login_response_body(
 fn build_2fa_error(status: u64, code_was_set: bool) -> Option<NoCacheError> {
     match status {
         454 => {
-            let msg = if code_was_set {
-                "Govee rejected the configured 2FA code with status 454. The \
-                 code may be incorrect, expired, or from another login. Clear \
-                 govee_2fa_code (or GOVEE_2FA_CODE), then restart without a \
-                 code to request another email."
+            let (prompt, msg) = if code_was_set {
+                (
+                    TwoFactorPrompt::CodeRejected,
+                    "Govee rejected the 2FA code with status 454. The code may \
+                     be incorrect, expired, or from another login. Enter a new \
+                     one on the Govee2MQTT web page, or request another email \
+                     there. For a one-off command, run it without \
+                     GOVEE_2FA_CODE to request another email.",
+                )
             } else {
-                "Govee requires 2FA verification. Govee2MQTT requested a code \
-                 by email. Set govee_2fa_code in the add-on configuration (or \
-                 GOVEE_2FA_CODE) and restart within about 15 minutes."
+                (
+                    TwoFactorPrompt::CodeSent,
+                    "Govee requires 2FA verification. Govee2MQTT requested a \
+                     code by email. Enter it on the Govee2MQTT web page within \
+                     about 15 minutes. For a one-off command, pass it as \
+                     GOVEE_2FA_CODE.",
+                )
             };
             Some(NoCacheError(
                 TwoFactorLoginError {
                     status,
                     code_was_set,
+                    prompt,
                     message: msg,
                 }
                 .into(),
             ))
         }
         455 => {
-            let msg = if code_was_set {
-                "Govee rejected the configured 2FA code as invalid or expired \
-                 (status 455). It may be from another login. Clear \
-                 govee_2fa_code (or GOVEE_2FA_CODE), then restart without a \
-                 code to request another email."
+            let (prompt, msg) = if code_was_set {
+                (
+                    TwoFactorPrompt::CodeRejected,
+                    "Govee rejected the 2FA code as invalid or expired (status \
+                     455). It may be from another login. Enter a new one on \
+                     the Govee2MQTT web page, or request another email there. \
+                     For a one-off command, run it without GOVEE_2FA_CODE to \
+                     request another email.",
+                )
             } else {
-                "Govee returned status 455 with no configured 2FA code. \
-                 Restart without a code to retry login. If this continues, \
-                 check the Govee account credentials."
+                (
+                    TwoFactorPrompt::CodeNotSent,
+                    "Govee returned status 455 with no 2FA code. Request a \
+                     code on the Govee2MQTT web page. For a one-off command, \
+                     run it again without GOVEE_2FA_CODE. If this continues, \
+                     check the Govee account credentials.",
+                )
             };
             Some(NoCacheError(
                 TwoFactorLoginError {
                     status,
                     code_was_set,
+                    prompt,
                     message: msg,
                 }
                 .into(),
@@ -348,6 +411,20 @@ fn build_2fa_error(status: u64, code_was_set: bool) -> Option<NoCacheError> {
     }
 }
 
+/// For a client that leaves asking for a code to the sign-in
+fn build_2fa_not_requested_error() -> NoCacheError {
+    NoCacheError(
+        TwoFactorLoginError {
+            status: 454,
+            code_was_set: false,
+            prompt: TwoFactorPrompt::CodeNotSent,
+            message: "Govee requires 2FA verification. Enter the code on the \
+                      Govee2MQTT web page.",
+        }
+        .into(),
+    )
+}
+
 /// Preserve the actionable 454 guidance without claiming that a failed email
 /// request succeeded.
 fn build_2fa_request_failed_error() -> NoCacheError {
@@ -355,11 +432,12 @@ fn build_2fa_request_failed_error() -> NoCacheError {
         TwoFactorLoginError {
             status: 454,
             code_was_set: false,
+            prompt: TwoFactorPrompt::CodeNotSent,
             message: "Govee requires 2FA verification, but Govee2MQTT could not \
-                      request a code by email. Restart without a code after a short \
-                      wait to retry. After the email arrives, set govee_2fa_code in \
-                      the add-on configuration (or GOVEE_2FA_CODE) and restart \
-                      within about 15 minutes.",
+                      request a code by email. Request it again on the Govee2MQTT \
+                      web page after a short wait, then enter the code there within \
+                      about 15 minutes. For a one-off command, run it again to \
+                      retry, then pass the code as GOVEE_2FA_CODE.",
         }
         .into(),
     )
@@ -463,9 +541,10 @@ pub struct UndocApiArguments {
     pub govee_password: Option<String>,
 
     /// Verification code emailed by Govee. Leave unset on first start.
-    /// On status 454, Govee2MQTT requests a code. Set it and restart within
-    /// about 15 minutes. If Govee rejects it, clear it and restart without a
-    /// code to request another. Defaults to GOVEE_2FA_CODE.
+    /// On status 454, Govee2MQTT requests a code. `serve` takes it on its web
+    /// page, so this is for one-off commands. Set it and run again within
+    /// about 15 minutes. If Govee rejects it, run again without it to
+    /// request another. Defaults to GOVEE_2FA_CODE.
     #[arg(long, global = true)]
     pub govee_2fa_code: Option<String>,
 
@@ -537,10 +616,13 @@ pub struct GoveeUndocumentedApi {
     password: String,
     /// Optional 2FA verification code. Govee accepts this as the `code` field on
     /// the login request body when the account has two-factor enabled. The code
-    /// is config-driven: the addon reads it from `govee_2fa_code` / GOVEE_2FA_CODE
-    /// at startup. After a successful login it is cleared so it is not replayed on
+    /// comes from the web page while `serve` runs, or from GOVEE_2FA_CODE at
+    /// startup. After a successful login it is cleared so it is not replayed on
     /// subsequent token refreshes. A later 2FA challenge requires another code.
     code: std::sync::Mutex<Option<String>>,
+    /// Whether a 454 has this client ask Govee to email a code. Only the
+    /// one that signs in may: every new code makes the previous one useless.
+    asks_for_code: bool,
     client_id: String,
 }
 
@@ -552,6 +634,7 @@ impl Clone for GoveeUndocumentedApi {
             code: std::sync::Mutex::new(
                 self.code.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             ),
+            asks_for_code: self.asks_for_code,
             client_id: self.client_id.clone(),
         }
     }
@@ -567,8 +650,24 @@ impl GoveeUndocumentedApi {
             email,
             password,
             code: std::sync::Mutex::new(None),
+            asks_for_code: true,
             client_id,
         }
+    }
+
+    /// For the task that signs in while `serve` runs. It is the one that
+    /// waits for the code, so it is the one to ask for it.
+    pub fn for_sign_in(mut self) -> Self {
+        self.asks_for_code = true;
+        self
+    }
+
+    /// For every other user of the account while `serve` runs. It holds no
+    /// code and asks for none: if Govee wants one, the sign-in deals with
+    /// that, and a second request would make the code it waits for useless.
+    pub fn not_for_sign_in(mut self) -> Self {
+        self.asks_for_code = false;
+        self.with_code(None)
     }
 
     /// Builder-style setter for the 2FA verification code. Pass `None` if 2FA is
@@ -805,6 +904,9 @@ impl GoveeUndocumentedApi {
 
     fn invalidate_2fa_request_cache(&self, cache: &sqlite_cache::Cache) -> anyhow::Result<()> {
         let cache_key = self.verification_request_cache_key();
+        // A record that could not be written to disk is kept in memory, and
+        // memory is read first
+        crate::cache::memory_forget("undoc-api", &cache_key);
         cache
             .topic("undoc-api")
             .context("opening the undocumented API cache for 2FA request invalidation")?
@@ -814,6 +916,24 @@ impl GoveeUndocumentedApi {
                 format!("invalidating the cached Govee 2FA verification request {cache_key}")
             })?;
         Ok(())
+    }
+
+    /// Whether a verification code is set for the next sign-in
+    pub fn has_code(&self) -> bool {
+        self.code
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Ask Govee for another verification email now, although one was asked
+    /// for recently. Only for when the user asks: the new code makes the
+    /// previous one useless.
+    pub async fn resend_2fa_code(&self) -> anyhow::Result<()> {
+        let cache = CACHE.load();
+        self.invalidate_2fa_request_cache(&cache)?;
+        self.request_2fa_code_cached(&cache, self.request_2fa_code_impl())
+            .await
     }
 
     /// Suppress duplicate emails for one account for 15 minutes.
@@ -878,11 +998,7 @@ impl GoveeUndocumentedApi {
     where
         Fut: Future<Output = anyhow::Result<()>>,
     {
-        let code_was_set = self
-            .code
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
+        let code_was_set = self.has_code();
         if matches!(status, 454 | 455) && code_was_set {
             if let Err(err) = self.invalidate_2fa_request_cache(cache) {
                 log::warn!(
@@ -891,6 +1007,9 @@ impl GoveeUndocumentedApi {
                      steps stay visible."
                 );
             }
+        }
+        if status == 454 && !code_was_set && !self.asks_for_code {
+            return Ok(Some(build_2fa_not_requested_error()));
         }
         if status == 454 && !code_was_set {
             // A failed request must never replace the 454 guidance. serve.rs
@@ -952,7 +1071,13 @@ impl GoveeUndocumentedApi {
                 // negative_ttl) could still trap retries. Invalidating here
                 // guarantees the very next call re-executes login_account_impl
                 // with whatever fresh code the user has set.
-                self.invalidate_account_login();
+                //
+                // Not for a client that only uses the account: its answer can
+                // arrive after the sign-in has stored a new login, and would
+                // throw that away.
+                if self.asks_for_code {
+                    self.invalidate_account_login();
+                }
                 return Err(anyhow::Error::from(err));
             }
         }
@@ -2355,6 +2480,68 @@ mod test {
     }
 
     #[tokio::test]
+    async fn only_the_sign_in_asks_for_a_code() {
+        let cache = fresh_cache();
+        let requests = AtomicUsize::new(0);
+        let configured =
+            GoveeUndocumentedApi::new("a@b.com", "pw").with_code(Some("old".to_string()));
+
+        // As the AWS IoT client and the web page's requests are made
+        let other = configured.clone().not_for_sign_in();
+        assert!(!other.has_code(), "a leftover code must not be replayed");
+        let err = other
+            .handle_2fa_status(&cache, 454, async {
+                requests.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .unwrap()
+            .expect("454 produces a user-facing error");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            two_factor_prompt(&err.into()),
+            Some(TwoFactorPrompt::CodeNotSent)
+        );
+
+        let sign_in = other.clone().for_sign_in();
+        sign_in
+            .handle_2fa_status(&cache, 454, async {
+                requests.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .unwrap()
+            .expect("454 produces a user-facing error");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// What `resend_2fa_code` does, against a cache of the test's own
+    #[tokio::test]
+    async fn resend_clears_the_fifteen_minute_record() {
+        let cache = fresh_cache();
+        let requests = AtomicUsize::new(0);
+        let api = GoveeUndocumentedApi::new("a@b.com", "pw");
+        let ask = || {
+            api.request_2fa_code_cached(&cache, async {
+                requests.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), anyhow::Error>(())
+            })
+        };
+
+        ask().await.unwrap();
+        ask().await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        api.invalidate_2fa_request_cache(&cache).unwrap();
+        ask().await.unwrap();
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "asking again must send another email"
+        );
+    }
+
+    #[tokio::test]
     async fn configured_code_paths_do_not_request_another_code() {
         let cache = fresh_cache();
         let requests = AtomicUsize::new(0);
@@ -2369,7 +2556,11 @@ mod test {
                 .await
                 .expect("configured-code status handling succeeds")
                 .expect("2FA status produces a user-facing error");
-            assert!(format!("{}", err.0).contains("Clear govee_2fa_code"));
+            assert!(format!("{}", err.0).contains("Enter a new one on the Govee2MQTT web page"));
+            assert_eq!(
+                two_factor_prompt(&err.into()),
+                Some(TwoFactorPrompt::CodeRejected)
+            );
         }
         assert_eq!(
             requests.load(Ordering::SeqCst),
@@ -2470,8 +2661,8 @@ mod test {
             .expect("454 produces a user-facing error");
         let msg = format!("{}", err.0);
         assert!(
-            msg.contains("govee_2fa_code"),
-            "the user must still be told which setting to fill in: {msg}"
+            msg.contains("web page"),
+            "the user must still be told where to enter the code: {msg}"
         );
         assert!(
             msg.contains("could not request a code by email"),
@@ -2552,8 +2743,12 @@ mod test {
             .expect("a raw request error must not abort 2FA reporting")
             .expect("454 produces a user-facing error");
         let msg = format!("{}", err.0);
-        assert!(msg.contains("govee_2fa_code"));
+        assert!(msg.contains("web page"));
         assert!(msg.contains("could not request a code by email"));
+        assert_eq!(
+            two_factor_prompt(&err.into()),
+            Some(TwoFactorPrompt::CodeNotSent)
+        );
         assert!(!msg.contains("Govee2MQTT requested a code by email"));
     }
 
@@ -2705,8 +2900,8 @@ mod test {
             "trusted mobile-app login does not request an email: {msg}"
         );
         assert!(
-            msg.contains("govee_2fa_code"),
-            "user must see the config field name: {msg}"
+            msg.contains("web page") && msg.contains("GOVEE_2FA_CODE"),
+            "user must see where the code goes: {msg}"
         );
         assert!(
             msg.contains("15 minutes"),
@@ -2723,7 +2918,7 @@ mod test {
             "user must understand the code itself was rejected: {msg}"
         );
         assert!(
-            msg.contains("Clear govee_2fa_code") && msg.contains("restart without a code"),
+            msg.contains("web page") && msg.contains("request another email"),
             "user must be told how to trigger a fresh request: {msg}"
         );
     }
@@ -2773,6 +2968,17 @@ mod test {
                 Some((status, code_was_set)),
                 "the live-test probe must see only status and code state"
             );
+            let expected = match (status, code_was_set) {
+                (_, true) => TwoFactorPrompt::CodeRejected,
+                (454, false) => TwoFactorPrompt::CodeSent,
+                _ => TwoFactorPrompt::CodeNotSent,
+            };
+            assert_eq!(two_factor_prompt(&any_err), Some(expected));
+            // serve.rs sees it with context added
+            assert_eq!(
+                two_factor_prompt(&any_err.context("signing in")),
+                Some(expected)
+            );
         }
     }
 
@@ -2780,6 +2986,7 @@ mod test {
     fn unrelated_no_cache_error_is_not_classified_as_two_factor() {
         let err: anyhow::Error = NoCacheError(anyhow::anyhow!("transient transport error")).into();
         assert_eq!(classify_2fa_login_error(&err), None);
+        assert_eq!(two_factor_prompt(&err), None);
     }
 
     // --- HTTP error classification (P2.1: 5xx must bypass negative cache) ---
@@ -3185,6 +3392,7 @@ mod offline_start_test {
         let two_factor = TwoFactorLoginError {
             status: 454,
             code_was_set: false,
+            prompt: TwoFactorPrompt::CodeSent,
             message: "2FA required",
         };
         assert!(!is_govee_unreachable(

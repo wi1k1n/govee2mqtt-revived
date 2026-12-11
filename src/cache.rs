@@ -61,7 +61,7 @@ fn memory_put(topic: &str, key: &str, data: Vec<u8>, hard_ttl: Duration) {
     }
 }
 
-fn memory_forget(topic: &str, key: &str) {
+pub(crate) fn memory_forget(topic: &str, key: &str) {
     if let Ok(mut map) = MEMORY_FALLBACK.lock() {
         map.remove(&(topic.to_string(), key.to_string()));
     }

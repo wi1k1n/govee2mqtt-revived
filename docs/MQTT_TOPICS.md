@@ -41,6 +41,7 @@ arrive over a separate connection to Govee and need nothing from your broker.
 | `gv2mqtt/<id>/set-motion-distance` | `80cm` or `1.5m` (H2800 mmWave radar sensing range) |
 | `gv2mqtt/<id>/set-motion-timeout` | `30` to `900` seconds (H2800 mmWave radar delayed shut-off) |
 | `gv2mqtt/<id>/set-mode-scene` | A scene name |
+| `gv2mqtt/<id>/set-hdmi-source` | The name of an HDMI input the sync box lists, such as `HDMI 1` |
 | `gv2mqtt/<id>/scene-next` | Anything |
 | `gv2mqtt/<id>/scene-prev` | Anything |
 | `gv2mqtt/<id>/set-music-sensitivity` | `0` to `100` |
@@ -76,6 +77,7 @@ arrive over a separate connection to Govee and need nothing from your broker.
 | `gv2mqtt/<id>/auto-stop/state` | `ON` or `OFF` |
 | `gv2mqtt/<id>/notify-work-mode` | The current work mode |
 | `gv2mqtt/<id>/notify-mode-scene` | The current scene of a device that is not a light |
+| `gv2mqtt/<id>/notify-hdmi-source` | The HDMI input a sync box is on, by name |
 | `gv2mqtt/<id>/notify-music-sensitivity` | The stored sensitivity, or `None` |
 | `gv2mqtt/<id>/notify-power-memory` | The H2800 power-off memory mode |
 | `gv2mqtt/<id>/notify-brightness-pref` | The H2800 ambient light brightness preference (`1` to `100`) |

@@ -1,4 +1,4 @@
-# Govee to MQTT (Revived): twenty-seventh pre-release
+# Govee to MQTT (Revived): thirty-fifth pre-release
 
 Based on [wez/govee2mqtt](https://github.com/wez/govee2mqtt) `2026.03.25-ab9deb66`.
 
@@ -11,9 +11,13 @@ the web page matches the Home Assistant theme; Rhythm and Stippling
 palettes work on an H60B2; **Unavailable When Offline** marked offline H601C
 lights unavailable (the way back is untested); moving from wez's add-on kept all
 121 entities on one setup (on the tenth pre-release); on a Raspberry Pi it
-runs and every Tap-to-Run shortcut works, with a real Govee account; and on an
+runs and every Tap-to-Run shortcut works, with a real Govee account; on an
 H6104, brightness reads back correctly, whether set from Home Assistant, the
-Govee app or Alexa.
+Govee app or Alexa; the H1250's main light and ring switch separately; segment
+colour and `set-pixels` work over the LAN on an H706C;
+**Unavailable When LAN Stops Answering** marked an H706B unavailable and
+brought it back; and a lamp added while the bridge was running gained its name
+and effects without a restart.
 Take a Home Assistant backup first. Moving from wez's add-on: see
 [the migration steps](README.md#migrating-from-wezgovee2mqtt-zero-entity-loss).
 What to try, and how to report it: [TESTING.md](TESTING.md).
@@ -25,6 +29,145 @@ cannot recover by itself, and relies on being restarted.
 
 References such as `wez#739` are issues and pull requests in
 [wez/govee2mqtt](https://github.com/wez/govee2mqtt).
+
+## New since the thirty-fourth pre-release
+
+* **A sync box gets an HDMI Input dropdown.** Govee lists the HDMI inputs of a
+  sync box such as the H6604, and reports which one is chosen. The bridge now
+  adds an `HDMI Input` select that switches the input through the Platform API
+  and shows the one Govee reports. The inputs were already in the light's
+  effect list, which says nothing about the one in use. Needs an API key. **Not
+  tried on a real box**: an H6604 owner who can try it is very welcome. Asked
+  for in wez#479 and wez#588; the finding that Govee offers it came from
+  [lasswellt/govee-homeassistant](https://github.com/lasswellt/govee-homeassistant).
+* **The H7171 kettle's cloud status is read again.** Its status message holds
+  the key `sta` twice, and the bridge threw the whole message away, logging a
+  decoding error about once a minute. Both parts are kept now. Reported on the
+  Home Assistant forum by a tester who moved over from wez's add-on.
+* **H6054 shows the right brightness.** It takes a percentage but reports a
+  number from 20 to 254, so Home Assistant showed it at full from about 40%.
+  The H6104 had the same fault and was fixed the same way; the H6054 now uses
+  that mapping. Found in lasswellt/govee-homeassistant. Not tried on an
+  H6054.
+* **H7073 gets colour.** Govee's list gives it only power, brightness and
+  scenes, but its cloud status carries a colour, so it now gets colour and
+  brightness control over the account connection (needs the account sign-in).
+  No colour temperature is offered. Found in lasswellt/govee-homeassistant.
+  **Not tried on an H7073.**
+
+## New since the thirty-third pre-release
+
+* **The Status sensor no longer fills Home Assistant's database.** Each reading
+  carried the time the device was last read, so every poll made a new set of
+  attributes of several kilobytes, and Home Assistant stored each one. Users
+  reported one light taking over 8 GB. The times are left out, so the attributes
+  change only when the device does. The sensor's state, entity id and other
+  attributes are unchanged. **A history that has already grown is not shrunk by
+  this.** In Home Assistant, under Developer tools, Actions, run
+  `recorder.purge_entities` with the entity ids of the Status sensors (they end
+  in `_status`) and `keep_days: 0`; running `recorder.purge` with `repack: true`
+  afterwards gives the space back. Reported by
+  [MiguelCosta](https://github.com/MiguelCosta) (wez#758).
+* **The H1270's main and halo switches no longer flip back for a moment after a
+  command from Home Assistant.** The bridge told Home Assistant the new state at
+  once, but another packet arriving before the lamp's own report republished the
+  old one. Tried by its author on an H1270. From
+  [danieldubrovski](https://github.com/danieldubrovski)
+  ([pull request 27](https://github.com/fleshinachair/govee2mqtt-revived/pull/27)).
+
+## New since the thirty-second pre-release
+
+* **On the bridge's web page, the tile beside a device's name now switches it on
+  and off**, like the power switch beside it, and shows the change at once. A
+  sensor, or a device this bridge cannot reach, keeps a plain tile. Tried in
+  a browser by the maintainer. Suggested by [jknysz](https://github.com/jknysz)
+  (fork issue 25).
+
+## New since the thirty-first pre-release
+
+* **The web page is clearer about Bluetooth-only devices and groups.** A
+  Bluetooth-only device was shown as a light with controls that could not work;
+  it now says "Bluetooth only" and has none. A group made in the Govee app was
+  shown as waiting for a first reading, though Govee reports no status for
+  groups; it now says so. The tile shows a colour temperature when there is one,
+  as Home Assistant does, instead of a stale colour beside it. The problem report
+  no longer marks a device as Bluetooth-only when Govee's cloud lists it (an
+  H7093 that works over the LAN was marked), and at startup a Bluetooth-only
+  device is logged as such, not as "Unknown device type". Reported by
+  [jknysz](https://github.com/jknysz) (fork issue 25).
+
+## New since the thirtieth pre-release
+
+* **A bad reply from Govee no longer hides a group.** Since 8 December Govee
+  answers the scene list of group devices (the DreamView groups, and the
+  "group control" groups it makes itself) with an empty message field. This
+  version refused the reply, so the group was missing from Home Assistant, with
+  "Skipping entities for device" in the log. The reply is now read, and a scene
+  list that cannot be fetched costs a device only its Mode/Scene dropdown. The
+  same goes for the replies to commands and status requests. Tried in automated
+  tests against the reply Govee sends, and with real groups by
+  [patrichkof](https://github.com/patrichkof) and
+  [jknysz](https://github.com/jknysz). Reported by jknysz (fork issue 25,
+  wez#760).
+
+## New since the twenty-ninth pre-release
+
+* **H2800: scenes sent over the local network now look right.** "Siren" came out
+  as plain blue. This is the route used without a Govee API key; with one,
+  scenes go through Govee's cloud and were not affected. Tried by its author on
+  one H2800, where "Siren" then matched the Govee app by eye. From
+  [infy1995](https://github.com/infy1995)
+  ([pull request 22](https://github.com/fleshinachair/govee2mqtt-revived/pull/22)).
+* **The H2800's "Sunrise" scene, picked in the Govee app, now shows its name.**
+  Govee numbers it 0, which the bridge skipped. Tried by its author on an H2800.
+  From [infy1995](https://github.com/infy1995)
+  ([pull request 21](https://github.com/fleshinachair/govee2mqtt-revived/pull/21)).
+* **Option names that Govee sends translated are now matched by Govee's own
+  key**, so that options such as on and off are still found. No one has reported
+  this going wrong. Pointed out by
+  [Florian Horner](https://github.com/florianhorner) (wez#645).
+
+## New since the twenty-eighth pre-release
+
+* **Enter the Govee verification code on the web page, with no restart.** When
+  Govee asks for two-step verification, the bridge now emails you the code and
+  waits. Open the **Govee** panel in Home Assistant (with Docker,
+  `http://<host>:8056`) and type it in. Nothing is added to Home Assistant until
+  you are signed in. **The add-on's Govee 2FA Code setting is gone.** While the
+  bridge waits it does not try again by itself, so if Govee asks while it is
+  running, Tap-to-Run shortcuts and a reconnect of Govee's live updates wait for
+  the code; local control and the API key keep working. Like the rest of the web
+  page, the form has no password of its own. Its author tried it once with a
+  real account, outside Home Assistant; **it has not been tried through the
+  Home Assistant panel.** From [infy1995](https://github.com/infy1995)
+  ([pull request 20](https://github.com/fleshinachair/govee2mqtt-revived/pull/20)).
+* **A scene picked in the Govee app now shows in Home Assistant.** It needs your
+  Govee account login, and the app must reach the light through the cloud: turn
+  the phone's Bluetooth off, or nothing is reported. **Confirmed on the H2800
+  only**; reports from other models are welcome. From
+  [infy1995](https://github.com/infy1995)
+  ([pull request 19](https://github.com/fleshinachair/govee2mqtt-revived/pull/19)).
+* **Help for greyed-out devices with your own MQTT broker:** the
+  [FAQ](docs/FAQ.md#my-devices-appear-greyed-out--unavailable-in-home-assistant)
+  now covers broker access rules that stop the bridge hearing Home Assistant
+  restart (wez#572).
+
+## New since the twenty-seventh pre-release
+
+* **H607C, H60B0 and H60B2: the color you ask for is no longer lost when the
+  lamp is switched on.** Woken over the LAN, these lamps went back to their last
+  music mode or scene and ignored the color sent with the power-on. The bridge
+  now waits one second before sending it, for these three models only, when the
+  lamp is off and the command carries a color or color temperature. Tried by
+  its author on an H607C and an H60B0; the H60B2 and color temperature are
+  untried. From [Paulo Silveira](https://github.com/peas)
+  ([pull request 17](https://github.com/fleshinachair/govee2mqtt-revived/pull/17)).
+* **H6104 color: the two trials are removed.** The strip's owner tested both and
+  it ignores color sent over the cloud, so the bridge no longer sends it that
+  way. Its color appears to work only over Bluetooth, which the bridge does not
+  use. Power and brightness are unchanged. With thanks to Pissbirne (fork #13).
+* **Confirmed since earlier pre-releases:** the H1250 main light and ring
+  switches, both ways with the Govee app (SvKohn, fork #16).
 
 ## New since the twenty-sixth pre-release
 
@@ -82,7 +225,7 @@ References such as `wez#739` are issues and pull requests in
   the local network first, and Home Assistant was never told what Govee said
   about it afterwards
   ([issue 14](https://github.com/fleshinachair/govee2mqtt-revived/issues/14)).
-  Allow up to about 20 minutes for the bridge to read Govee's list again.
+  Allow up to about 25 minutes for the bridge to read Govee's list again.
   Entity IDs created under the generic name keep it. Reported by
   [Paulo Silveira](https://github.com/peas). Passes tests; not yet tried with a
   real lamp.

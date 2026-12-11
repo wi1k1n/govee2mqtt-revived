@@ -1,0 +1,30 @@
+{
+  "proType": 2,
+  "sku": "H2800",
+  "device": "AA:BB:CC:DD:EE:FF:11:22",
+  "softVersion": "1.00.21",
+  "wifiSoftVersion": "1.01.14",
+  "wifiHardVersion": "1.07.00",
+  "cmd": "status",
+  "type": 0,
+  "pactType": 1,
+  "pactCode": 1,
+  "state": {
+    "onOff": 1,
+    "brightness": 99,
+    "color": {
+      "r": 255,
+      "g": 0,
+      "b": 0
+    },
+    "colorTemInKelvin": 0,
+    "mode": 7,
+    "result": 1
+  },
+  "op": {
+    "command": [
+      "qgUEGYIAAAAAAAAAAAAAAAAAADA=",
+      "qhEAHg8PAP8yAAAAAAAAAAAAAGg="
+    ]
+  }
+}

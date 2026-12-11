@@ -731,8 +731,9 @@ impl GoveeApiClient {
 struct GetDeviceScenesResponse {
     #[serde(rename = "requestId")]
     pub request_id: String,
+    #[serde(default, deserialize_with = "lenient_code")]
     pub code: u32,
-    #[serde(rename = "msg")]
+    #[serde(rename = "msg", default, deserialize_with = "lenient_message")]
     pub message: String,
     pub payload: GetDeviceScenesResponsePayload,
 }
@@ -785,8 +786,9 @@ struct ControlDeviceCapability {
 struct ControlDeviceResponse {
     #[serde(rename = "requestId")]
     pub request_id: String,
+    #[serde(default, deserialize_with = "lenient_code")]
     pub code: u32,
-    #[serde(rename = "msg")]
+    #[serde(rename = "msg", default, deserialize_with = "lenient_message")]
     pub message: String,
 
     pub capability: ControlDeviceResponseCapability,
@@ -820,8 +822,9 @@ struct GetDeviceStateRequestPayload {
 struct GetDeviceStateResponse {
     #[serde(rename = "requestId")]
     pub request_id: String,
+    #[serde(default, deserialize_with = "lenient_code")]
     pub code: u32,
-    #[serde(rename = "msg")]
+    #[serde(rename = "msg", default, deserialize_with = "lenient_message")]
     pub message: String,
     pub payload: HttpDeviceState,
 }
@@ -925,11 +928,33 @@ where
     Ok(devices)
 }
 
+/// The instance with which a sync box (the H6604) chooses its HDMI input
+pub const HDMI_SOURCE_INSTANCE: &str = "hdmiSource";
+
 impl HttpDeviceInfo {
     pub fn capability_by_instance(&self, instance: &str) -> Option<&DeviceCapability> {
         self.capabilities
             .iter()
             .find(|c| c.instance.eq_ignore_ascii_case(instance))
+    }
+
+    /// The HDMI inputs of a sync box: the capability that chooses between them,
+    /// and each input's name with the value Govee takes for it. `None` for a
+    /// device that has none, or whose list is empty.
+    pub fn hdmi_source_inputs(&self) -> Option<(&DeviceCapability, Vec<(String, JsonValue)>)> {
+        let capability = self.capabilities.iter().find(|c| {
+            matches!(c.kind, DeviceCapabilityKind::Mode)
+                && c.instance.eq_ignore_ascii_case(HDMI_SOURCE_INSTANCE)
+        })?;
+        let Some(DeviceParameters::Enum { options }) = &capability.parameters else {
+            return None;
+        };
+        let inputs: Vec<(String, JsonValue)> = options
+            .iter()
+            .filter(|option| !option.name.is_empty())
+            .map(|option| (option.name.clone(), option.value.clone()))
+            .collect();
+        (!inputs.is_empty()).then_some((capability, inputs))
     }
 
     pub fn supports_rgb(&self) -> bool {
@@ -1266,8 +1291,9 @@ pub struct EnumOption {
 }
 
 /// Some devices send an option name as a map of translations instead of a
-/// string. Prefer English, then Govee's own `key`; never fail the device list
-/// over a label.
+/// string. Prefer Govee's own `key`, then English: names are looked up by exact
+/// text (such as `on` and `off`), and a translation can differ from the plain
+/// name even in capitals. Never fail the device list over a label.
 fn deserialize_name_field<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1279,10 +1305,10 @@ where
     match v {
         Value::String(s) => Ok(s),
         Value::Object(map) => {
-            if let Some(Value::String(en)) = map.get("en") {
-                Ok(en.clone())
-            } else if let Some(Value::String(key)) = map.get("key") {
+            if let Some(Value::String(key)) = map.get("key") {
                 Ok(key.clone())
+            } else if let Some(Value::String(en)) = map.get("en") {
+                Ok(en.clone())
             } else {
                 Ok(serde_json::Value::Object(map).to_string())
             }
@@ -1314,9 +1340,34 @@ pub(crate) fn from_json_with_policy<T: serde::de::DeserializeOwned, S: AsRef<[u8
     })
 }
 
+/// The text of a reply's `msg`. Since 2026-12-08 Govee sends `"msg": null`
+/// with a good scene list for a group (wez/govee2mqtt#760), and the text is
+/// only ever used in logs, so null or absent reads as empty.
+fn lenient_message<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// As [`lenient_message`], for a `code` that is null or absent. Nothing reads
+/// it from a reply that reached the parser, because an embedded status other
+/// than 200 is turned into an error before then.
+fn lenient_code<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct EmbeddedRequestStatus {
-    #[serde(rename = "message", alias = "msg")]
+    #[serde(
+        rename = "message",
+        alias = "msg",
+        default,
+        deserialize_with = "lenient_message"
+    )]
     _message: String,
     #[serde(alias = "code")]
     status: u16,
@@ -1591,6 +1642,66 @@ pub(crate) mod test {
     fn get_device_scenes() {
         let resp: GetDeviceScenesResponse = from_json(&SCENE_LIST).unwrap();
         k9::assert_matches_snapshot!(format!("{resp:#?}"));
+    }
+
+    /// Since 2026-12-08 Govee answers the scene list of a group (`GeneralGroup`,
+    /// the DreamView groups) with `"msg": null` and no `code`, next to a good
+    /// list. wez/govee2mqtt#760
+    #[test]
+    fn a_scene_list_with_null_msg_and_no_code_is_read() {
+        let body = r#"{"requestId":"uuid","msg":null,"payload":{"sku":"GeneralGroup",
+            "device":"11263859","capabilities":[{"type":"devices.capabilities.dynamic_scene",
+            "instance":"lightScene","parameters":{"dataType":"ENUM","options":[
+            {"name":"Bonfire","value":{"id":5,"paramId":0}}]}}]}}"#;
+        let resp: GetDeviceScenesResponse = from_json(body).unwrap();
+        assert_eq!(resp.payload.sku, "GeneralGroup");
+        assert_eq!(resp.payload.capabilities.len(), 1);
+
+        // The same with the fields present but null, and with msg missing
+        for envelope in [
+            r#""code":null,"msg":null"#,
+            r#""code":200"#,
+            r#""msg":"success","code":200"#,
+        ] {
+            let body = format!(
+                r#"{{"requestId":"uuid",{envelope},"payload":{{"sku":"GeneralGroup","device":"1","capabilities":[]}}}}"#
+            );
+            let parsed: anyhow::Result<GetDeviceScenesResponse> = from_json(&body);
+            parsed.unwrap_or_else(|err| panic!("{envelope}: {err:#}"));
+        }
+    }
+
+    /// The control and state replies share the envelope, and a command that
+    /// worked must not be reported as failed over the text of its reply.
+    #[test]
+    fn control_and_state_replies_with_null_msg_are_read() {
+        let control = r#"{"requestId":"uuid","msg":null,"capability":{
+            "type":"devices.capabilities.on_off","instance":"powerSwitch","value":1,
+            "state":{"status":"success"}}}"#;
+        let parsed: ControlDeviceResponse = from_json(control).unwrap();
+        assert!(parsed.message.is_empty());
+
+        let state = r#"{"requestId":"uuid","msg":null,"code":null,"payload":{
+            "sku":"H6000","device":"1","capabilities":[]}}"#;
+        let parsed: GetDeviceStateResponse = from_json(state).unwrap();
+        assert_eq!(parsed.code, 0);
+    }
+
+    /// A refusal still has to read as a refusal when its `msg` is null, so that
+    /// a 400 means "no scenes from here" and not a failure to read the reply.
+    #[test]
+    fn a_refusal_with_null_msg_keeps_its_status() {
+        let url =
+            reqwest::Url::parse("https://example.invalid/router/api/v1/device/scenes").unwrap();
+        let body = br#"{"requestId":"uuid","msg":null,"code":400,
+            "payload":{"sku":"GeneralGroup","device":"1"}}"#;
+        let err = parse_json_body_with_policy::<GetDeviceScenesResponse>(&url, body, false)
+            .expect_err("a 400 is not a scene list");
+        assert_eq!(
+            HttpRequestFailed::from_err(&err).map(|e| e.status),
+            Some(reqwest::StatusCode::BAD_REQUEST),
+            "{err:#}"
+        );
     }
 
     const GET_DEVICE_STATE_EXAMPLE: &str = include_str!("../test-data/get_device_state.json");
@@ -2350,11 +2461,25 @@ pub(crate) mod test {
         assert_eq!(options[0].name, "Game");
     }
 
+    /// wez/govee2mqtt#645: a translated `on` or `off` must still be found.
+    #[test]
+    fn a_translated_option_is_found_by_its_key() {
+        let parameters: DeviceParameters = from_json(
+            r#"{"dataType":"ENUM","options":[
+                {"name":{"en":"On","key":"on"},"value":1},
+                {"name":{"en":"Off","key":"off"},"value":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parameters.enum_parameter_by_name("on"), Some(1));
+        assert_eq!(parameters.enum_parameter_by_name("off"), Some(0));
+    }
+
     #[test]
     fn option_name_fallbacks_never_fail() {
         for (name, expected) in [
             (r#""Plain""#, "Plain"),
-            (r#"{"en":"English","key":"Key"}"#, "English"),
+            (r#"{"en":"English","key":"Key"}"#, "Key"),
+            (r#"{"de":"Spiel","en":"English"}"#, "English"),
             (r#"{"de":"Spiel","key":"Key"}"#, "Key"),
             (r#"{"de":"Spiel"}"#, r#"{"de":"Spiel"}"#),
             ("7", "7"),

@@ -87,3 +87,30 @@ body {
   width: 1.4rem;
   height: 1.4rem;
 }
+
+/* The tile beside a name switches the device on and off */
+button.device-icon {
+  padding: 0;
+  cursor: pointer;
+}
+
+button.device-icon:hover {
+  border-color: var(--bs-primary);
+}
+
+button.device-icon:focus-visible {
+  outline: 2px solid var(--bs-primary);
+  outline-offset: 2px;
+}
+
+/* The form for Govee's emailed verification code */
+.gv-login-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.gv-login-row input {
+  flex: 1 1 12rem;
+  max-width: 16rem;
+}

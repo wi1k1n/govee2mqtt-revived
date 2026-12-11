@@ -139,6 +139,7 @@ To go back, stop this add-on and start the old one.
 |Segment Color|API Key|Find the `Segment 00X` light entities associated with your main light device in Home Assistant|
 |Local Segment Color|LAN|H6061, H6066 and H2800 segments work without an API key|
 |Device Events|API Key|Ice maker full, water empty, presence and similar, as event entities|
+|HDMI Input|API Key|A sync box that lists its HDMI inputs (the H6604) gets an `HDMI Input` select that chooses and shows the input. Not yet tried on a real box|
 
 * `API Key` means that you have [applied for a key from Govee](https://developer.govee.com/reference/apply-you-govee-api-key)
   and have configured it for use in govee2mqtt

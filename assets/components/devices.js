@@ -7,6 +7,19 @@ import { ICONS } from './icons.js';
 
 const LAN_HELP_URL = 'https://github.com/fleshinachair/govee2mqtt-revived/blob/main/docs/LAN.md';
 
+// The colour of white light at a temperature, as an approximation good enough
+// for a tile
+function kelvin_to_rgb(kelvin) {
+  const t = Math.min(Math.max(kelvin, 1000), 40000) / 100;
+  const clamp = (v) => Math.round(Math.min(Math.max(v, 0), 255));
+  const r = t <= 66 ? 255 : 329.698727446 * Math.pow(t - 60, -0.1332047592);
+  const g = t <= 66
+    ? 99.4708025861 * Math.log(t) - 161.1195681661
+    : 288.1221695283 * Math.pow(t - 60, -0.0755148492);
+  const b = t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
+  return [clamp(r), clamp(g), clamp(b)];
+}
+
 // Icons for devices whose model has none of its own
 const TYPE_ICONS = {
   'devices.types.light': 'mdi:lightbulb',
@@ -183,8 +196,17 @@ export class DeviceList extends LitElement {
   }
 
   _set_power_on(e) {
-    const device_id = e.target.dataset.id;
-    const on = e.target.checked;
+    this._power(e.target.dataset.id, e.target.checked);
+  }
+
+  // The tile beside a name does what the power switch does
+  _toggle_power(e) {
+    const device_id = e.currentTarget.dataset.id;
+    const item = this.deviceList?.find((d) => d.id === device_id);
+    this._power(device_id, !this._shown(device_id, 'power', Boolean(item?.state?.on)));
+  }
+
+  _power(device_id, on) {
     this._hold(device_id, 'power', on);
     this._send(device_id, 'power', `power/${on ? 'on' : 'off'}`);
   }
@@ -258,9 +280,18 @@ export class DeviceList extends LitElement {
     const state = item.state;
     let style = nothing;
 
-    if (state && (state.light_on ?? state.on) && !NO_COLOR.has(item.device_type)) {
+    // A switch just flipped shows at once, as the power switch does
+    const reported = Boolean(state?.on);
+    const power = this._shown(item.id, 'power', reported);
+    const lit = power !== reported ? power : Boolean(state?.light_on ?? state?.on);
+
+    if (state && lit && !NO_COLOR.has(item.device_type)) {
       let {r, g, b} = state.color;
-      if (r + g + b === 0) {
+      if (state.kelvin > 0) {
+        // A colour temperature wins, as it does in Home Assistant: some
+        // lights go on reporting the last colour beside it
+        [r, g, b] = kelvin_to_rgb(state.kelvin);
+      } else if (r + g + b === 0) {
         // Showing a white temperature rather than a colour
         [r, g, b] = [255, 214, 170];
       }
@@ -268,16 +299,30 @@ export class DeviceList extends LitElement {
       style = `background-color: rgb(${r}, ${g}, ${b}); color: ${dark ? '#000' : '#fff'}`;
     }
 
+    const picture = html`<svg viewBox="0 0 24 24" aria-hidden="true">${svg`<path fill="currentColor" d=${path}></path>`}</svg>`;
+
+    // Nothing to switch on a sensor, or on a device this bridge cannot reach
+    if (item.controllable === false || NO_POWER.has(item.device_type)) {
+      return html`<span class="device-icon" style=${style}>${picture}</span>`;
+    }
     return html`
-      <span class="device-icon" style=${style}>
-        <svg viewBox="0 0 24 24" aria-hidden="true">${svg`<path fill="currentColor" d=${path}></path>`}</svg>
-      </span>`;
+      <button
+        type="button"
+        class="device-icon"
+        style=${style}
+        data-id=${item.id}
+        title="Switch ${power ? 'off' : 'on'}"
+        aria-label="Switch ${item.name} ${power ? 'off' : 'on'}"
+        @click=${this._toggle_power}>${picture}</button>`;
   }
 
   _summarize_state(item) {
     const state = item.state;
+    if (item.controllable === false) {
+      return 'Bluetooth only: this bridge cannot reach it';
+    }
     if (!state) {
-      return 'Waiting for the first reading';
+      return item.group ? 'Govee reports no status for groups' : 'Waiting for the first reading';
     }
     if (NO_POWER.has(item.device_type)) {
       return 'Sensor';
@@ -297,6 +342,12 @@ export class DeviceList extends LitElement {
 
   // One line of words where there used to be a row of badges
   _render_status(item) {
+    if (item.controllable === false) {
+      return html`<span class="device-state">Bluetooth only</span>`;
+    }
+    if (!item.state && item.group) {
+      return html`<span class="device-state">Group</span>`;
+    }
     if (!item.state) {
       return html`<a class="device-state is-bad" href=${LAN_HELP_URL} target="_blank" rel="noopener">No status yet: help</a>`;
     }
@@ -339,7 +390,10 @@ export class DeviceList extends LitElement {
     const updated = item.state ?
       html`${timeAgo(new Date(item.state.updated))}` : html``;
 
-    const power_switch = NO_POWER.has(item.device_type) ? nothing : html`
+    // Nothing here can reach a Bluetooth-only device
+    const unreachable = item.controllable === false;
+
+    const power_switch = unreachable || NO_POWER.has(item.device_type) ? nothing : html`
       <span class="form-switch"><input
         data-id=${item.id}
         class="form-check-input"
@@ -350,7 +404,7 @@ export class DeviceList extends LitElement {
         .checked=${live(this._shown(item.id, 'power', Boolean(item.state?.on)))}
       ></span>`;
 
-    const color_picker = NO_COLOR.has(item.device_type) ? nothing : html`
+    const color_picker = unreachable || NO_COLOR.has(item.device_type) ? nothing : html`
       <input
         class="form-control form-control-color"
         data-id=${item.id}
@@ -360,7 +414,7 @@ export class DeviceList extends LitElement {
         type="color"
         .value=${live(this._shown(item.id, 'color', rgb_hex))}>`;
 
-    const brightness = item.device_type !== 'devices.types.light' ? nothing : html`
+    const brightness = unreachable || item.device_type !== 'devices.types.light' ? nothing : html`
       <input
         class="form-range device-brightness"
         type="range"
@@ -375,7 +429,7 @@ export class DeviceList extends LitElement {
         .value=${live(String(this._shown(item.id, 'brightness', item.state?.brightness ?? 0)))}>`;
 
     return html`
-      <tr class="device-row ${item.state ? '' : 'table-warning'}">
+      <tr class="device-row ${item.state || item.group || unreachable ? '' : 'table-warning'}">
         <td>
           <div class="device-name">
             ${this._render_icon(item)}
@@ -390,7 +444,7 @@ export class DeviceList extends LitElement {
         <td>${power_switch}</td>
         <td>${color_picker}</td>
         <td>${brightness}</td>
-        <td>${this._render_effects(item)}</td>
+        <td>${unreachable ? nothing : this._render_effects(item)}</td>
         <td><tt>${item.id}</tt></td>
         <td style="width: 10em">${updated}</td>
         <td>${this._render_status(item)}</td>

@@ -13,7 +13,7 @@ use crate::hass_mqtt::number::{
 };
 use crate::hass_mqtt::scene::SceneConfig;
 use crate::hass_mqtt::select::{
-    MotionDistanceSelect, PowerMemorySelect, SceneModeSelect, WorkModeSelect,
+    HdmiSourceSelect, MotionDistanceSelect, PowerMemorySelect, SceneModeSelect, WorkModeSelect,
 };
 use crate::hass_mqtt::sensor::{
     BatterySensor, CapabilitySensor, DeviceStatusDiagnostic, EnergyMonitoringSensor,
@@ -22,7 +22,9 @@ use crate::hass_mqtt::sensor::{
 };
 use crate::hass_mqtt::switch::{AutoStopSwitch, CapabilitySwitch};
 use crate::hass_mqtt::work_mode::ParsedWorkMode;
-use crate::platform_api::{DeviceCapability, DeviceCapabilityKind, DeviceType};
+use crate::platform_api::{
+    DeviceCapability, DeviceCapabilityKind, DeviceType, HDMI_SOURCE_INSTANCE,
+};
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, oneclick_topic, purge_cache_topic};
 use crate::service::quirks::sku_supports_video_mode;
@@ -234,8 +236,12 @@ pub async fn enumerate_entities_for_device(
     }
 
     if d.device_type() != DeviceType::Light {
-        if let Some(scenes) = SceneModeSelect::new(d, state).await? {
-            entities.add(scenes);
+        // A scene list that cannot be had is no reason to drop the rest of the
+        // device: the lights above do the same (wez/govee2mqtt#760)
+        match SceneModeSelect::new(d, state).await {
+            Ok(Some(scenes)) => entities.add(scenes),
+            Ok(None) => {}
+            Err(err) => log::warn!("No scene list for {d}, so no Mode/Scene select: {err:#}"),
         }
     }
 
@@ -249,24 +255,26 @@ pub async fn enumerate_entities_for_device(
     // Fixtures with LAN/IoT zone and gradient toggles expose synthetic
     // switches when LAN or IoT control is enabled (omitting any already
     // advertised by the Platform API).
-    if d.supports_zone_toggles()
-        && (d.lan_device.is_some() || (iot_reachable && d.iot_api_supported()))
-    {
+    let iot_control_available = iot_reachable && d.iot_api_supported();
+    if d.supports_zone_toggles() && (d.lan_device.is_some() || iot_control_available) {
         for switch in CapabilitySwitch::unadvertised_zone_and_gradient_toggles(d, state).await? {
             entities.add(switch);
         }
     }
 
-    // Hardware settings require LAN or AWS IoT transport (Platform-only mode
-    // cannot write `ptReal` registers). Motion/radar settings additionally
-    // require an AWS IoT topic so the full `aa 47 01` frame (user schedule and
-    // unit-specific opaque bytes) can be read back before any write.
-    if d.supports_hardware_settings() && (d.lan_device.is_some() || iot_reachable) {
+    // Hardware settings need a write path: LAN, or AWS IoT unless the device
+    // is listed in `GOVEE_NO_IOT_CONTROL` (Platform-only mode cannot write
+    // `ptReal` registers). The motion settings rewrite the whole `aa 47 01`
+    // frame, which holds the schedule saved by the Govee app, and the Button
+    // Indicator rewrites the indicator schedule after its on/off byte, so
+    // those also need an AWS IoT readback path. Reads stay allowed for
+    // listed devices.
+    if d.supports_hardware_settings() && d.pt_real_writable() {
         entities.add(PowerMemorySelect::new(d, state)?);
         entities.add(BrightnessPrefNumber::new(d, state)?);
         entities.add(ButtonConfig::onetap_adjust_for_device(d)?);
-        entities.add(CapabilitySwitch::button_indicator(d, state).await?);
-        if iot_reachable {
+        if d.pt_real_readable() {
+            entities.add(CapabilitySwitch::button_indicator(d, state).await?);
             entities.add(CapabilitySwitch::motion_mode(d, state).await?);
             entities.add(MotionDistanceSelect::new(d, state)?);
             entities.add(MotionTimeoutNumber::new(d, state)?);
@@ -295,6 +303,16 @@ pub async fn enumerate_entities_for_device(
                     // return a number to "unknown" on its own, so the button is
                     // the only way back to the Platform API default.
                     entities.add(ButtonConfig::clear_music_sensitivity_for_device(d)?);
+                }
+
+                // The HDMI input of a sync box. Its inputs also reach the light's
+                // effect list, which says nothing about which one is chosen.
+                DeviceCapabilityKind::Mode
+                    if cap.instance.eq_ignore_ascii_case(HDMI_SOURCE_INSTANCE) =>
+                {
+                    if let Some(select) = HdmiSourceSelect::new(d, info, state) {
+                        entities.add(select);
+                    }
                 }
 
                 DeviceCapabilityKind::ColorSetting
@@ -462,6 +480,45 @@ mod test {
             event_state: None,
         };
         device
+    }
+
+    /// The capability a sync box (the H6604) lists for its HDMI inputs
+    fn hdmi_source_capability() -> DeviceCapability {
+        crate::platform_api::from_json(
+            serde_json::json!({
+                "type": "devices.capabilities.mode",
+                "instance": "hdmiSource",
+                "parameters": {
+                    "dataType": "ENUM",
+                    "options": [
+                        {"name": "HDMI 1", "value": 1},
+                        {"name": "HDMI 2", "value": 2},
+                        {"name": "HDMI 3", "value": 3},
+                        {"name": "HDMI 4", "value": 4}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    /// A sync box gains exactly one entity for its HDMI inputs, and a device
+    /// without them none
+    #[tokio::test]
+    async fn a_sync_box_gains_an_hdmi_input_select() {
+        let without = entity_count(&device_with_capabilities("H9999", vec![])).await;
+        let with = device_with_capabilities("H9999", vec![hdmi_source_capability()]);
+
+        assert_eq!(entity_count(&with).await, without + 1);
+        let entities = enumerate_for_device(&with).await;
+        let id = crate::service::hass::topic_safe_id(&with);
+        let wanted = format!("gv2mqtt-{id}-hdmiSource");
+        assert!(
+            entities.unique_ids().contains(&wanted.as_str()),
+            "the select keeps one fixed unique id: {:?}",
+            entities.unique_ids()
+        );
     }
 
     /// An `AirPurifier` gains exactly one entity over the same capabilities
@@ -791,27 +848,27 @@ mod test {
             .chain(std::iter::once(crate::ble::GRADIENT_TOGGLE_INSTANCE))
             .map(|suffix| format!("gv2mqtt-{id}-{suffix}"))
             .collect();
-        let lan_safe_config_ids: Vec<String> = [
-            "power-memory",
-            "brightness-pref",
-            "onetap-adjust",
+        let lan_safe_config_ids: Vec<String> = ["power-memory", "brightness-pref", "onetap-adjust"]
+            .iter()
+            .map(|suffix| format!("gv2mqtt-{id}-{suffix}"))
+            .collect();
+        let readback_config_ids: Vec<String> = [
             "buttonIndicator",
+            "motionMode",
+            "motion-distance",
+            "motion-timeout",
         ]
         .iter()
         .map(|suffix| format!("gv2mqtt-{id}-{suffix}"))
         .collect();
-        let radar_config_ids: Vec<String> = ["motionMode", "motion-distance", "motion-timeout"]
-            .iter()
-            .map(|suffix| format!("gv2mqtt-{id}-{suffix}"))
-            .collect();
 
         let lan_entities = enumerate_for_device(&lan_only).await;
         // 1 status + 1 request-platform-data + 3 scene (next/prev/info) + 1 main light
         // + 4 synthetic switches (ambient/wall_wash/desk/gradient)
-        // + 4 LAN-safe config entities (power-memory, brightness-pref, onetap-adjust,
-        //   button-indicator; the 3 radar entities require AWS IoT for readback)
-        // + 16 segment lights = 30
-        assert_eq!(lan_entities.len(), 30);
+        // + 3 LAN-safe config entities (power-memory, brightness-pref, onetap-adjust;
+        //   button-indicator and the 3 radar entities require AWS IoT for readback)
+        // + 16 segment lights = 29
+        assert_eq!(lan_entities.len(), 29);
         let lan_ids: std::collections::BTreeSet<&str> =
             lan_entities.unique_ids().into_iter().collect();
         assert_eq!(lan_ids.len(), lan_entities.len());
@@ -828,10 +885,10 @@ mod test {
         {
             assert!(lan_ids.contains(uid.as_str()), "missing LAN entity {uid}");
         }
-        for uid in &radar_config_ids {
+        for uid in &readback_config_ids {
             assert!(
                 !lan_ids.contains(uid.as_str()),
-                "LAN-only H2800 must not advertise radar entity {uid} without IoT readback"
+                "LAN-only H2800 must not advertise {uid} without IoT readback"
             );
         }
 
@@ -886,7 +943,7 @@ mod test {
         );
         let platform_only_ids: std::collections::BTreeSet<&str> =
             platform_only_entities.unique_ids().into_iter().collect();
-        for uid in lan_safe_config_ids.iter().chain(radar_config_ids.iter()) {
+        for uid in lan_safe_config_ids.iter().chain(readback_config_ids.iter()) {
             assert!(
                 !platform_only_ids.contains(uid.as_str()),
                 "Platform-only H2800 must not advertise {uid}"
@@ -930,7 +987,7 @@ mod test {
         for uid in zone_and_gradient_ids
             .iter()
             .chain(lan_safe_config_ids.iter())
-            .chain(radar_config_ids.iter())
+            .chain(readback_config_ids.iter())
         {
             assert!(
                 iot_only_ids.contains(uid.as_str()),

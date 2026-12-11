@@ -5,19 +5,21 @@ use crate::lan_api::{
     Client as LanClient, DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice,
 };
 use crate::platform_api::{
-    rate_limit_of, DeviceCapability, DeviceType, GoveeApiClient, MusicModeSettings,
+    rate_limit_of, DeviceCapability, DeviceParameters, DeviceType, GoveeApiClient,
+    MusicModeSettings,
 };
+use crate::service::account_login::AccountLogin;
 use crate::service::coordinator::Coordinator;
 use crate::service::device::Device;
 use crate::service::hass::{topic_safe_id, HassClient};
 use crate::service::iot::IotClient;
 use crate::service::poll_backoff::PollBackoff;
 use crate::temperature::{TemperatureScale, TemperatureValue};
-use crate::undoc_api::{DeviceEntry, GoveeUndocumentedApi};
+use crate::undoc_api::{DeviceEntry, GoveeUndocumentedApi, LightEffectCategory};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{
@@ -57,6 +59,7 @@ pub struct State {
     platform_client: Mutex<Option<GoveeApiClient>>,
     platform_poll_backoff: Mutex<PollBackoff>,
     undoc_client: Mutex<Option<GoveeUndocumentedApi>>,
+    account_login: AccountLogin,
     iot_client: Mutex<Option<IotClient>>,
     hass_client: Mutex<Option<HassClient>>,
     hass_discovery_prefix: Mutex<String>,
@@ -356,6 +359,11 @@ impl State {
         self.undoc_client.lock().await.replace(client);
     }
 
+    /// Where the Govee account sign-in stands
+    pub fn account_login(&self) -> &AccountLogin {
+        &self.account_login
+    }
+
     #[allow(dead_code)]
     pub async fn get_undoc_client(&self) -> Option<GoveeUndocumentedApi> {
         self.undoc_client.lock().await.clone()
@@ -426,6 +434,9 @@ impl State {
     /// periodic polls are sent (subsequent changes arrive via unsolicited IoT
     /// pushes and change-ACK readbacks, while optimistic LAN writes clear the
     /// confirmed flag until IoT confirms them).
+    ///
+    /// These are reads, so they also run for devices listed in
+    /// `GOVEE_NO_IOT_CONTROL`, which only keeps writes off AWS IoT.
     pub async fn poll_pt_real_status(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
         let needs_status_snapshot =
             device.lan_device.is_some() && device.zone_status_hydration_needed();
@@ -672,6 +683,35 @@ impl State {
         anyhow::bail!("Unable to control light power state for {device}");
     }
 
+    /// Choose the HDMI input of a sync box, by the name Govee gives it
+    pub async fn device_set_hdmi_source(
+        self: &Arc<Self>,
+        device: &Device,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        let info = device.http_device_info.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{device} is not listed by the Platform API, so it has no HDMI input to choose"
+            )
+        })?;
+        let (capability, inputs) = info
+            .hdmi_source_inputs()
+            .ok_or_else(|| anyhow::anyhow!("{device} has no HDMI input to choose"))?;
+        let value = inputs
+            .iter()
+            .find(|(input, _)| input.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| anyhow::anyhow!("{device} has no HDMI input called {name:?}"))?;
+        let client = self.get_platform_client().await.ok_or_else(|| {
+            anyhow::anyhow!("Choosing the HDMI input of {device} needs a Govee API key")
+        })?;
+
+        log::info!("Using Platform API to set {device} HDMI input to {name}");
+        let result = client.control_device(info, capability, value).await?;
+        self.apply_platform_control_result(device, &result).await;
+        Ok(())
+    }
+
     pub async fn device_power_on(
         self: &Arc<Self>,
         device: &Device,
@@ -806,7 +846,7 @@ impl State {
             return Ok(());
         }
 
-        if device.iot_color_supported() {
+        if device.iot_api_supported() {
             if let Some(iot) = self.iot_for_command(device).await {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} color temperature");
@@ -899,6 +939,9 @@ impl State {
                         if let Some(info) = &device.undoc_device_info {
                             log::info!("Using IoT API to set {device} {instance} to {on}");
                             iot.send_real(&info.entry, command.base64()).await?;
+                            self.device_mut(&device.sku, &device.id)
+                                .await
+                                .set_element_toggle(element, on);
                             return Ok(());
                         }
                     }
@@ -998,10 +1041,12 @@ impl State {
             return Ok(());
         }
 
-        if let Some((iot, entry)) = self.iot_device(device).await {
-            log::info!("Using IoT API to {label} for {device}");
-            iot.send_real(entry, commands).await?;
-            return Ok(());
+        if device.iot_api_supported() {
+            if let Some((iot, entry)) = self.iot_device(device).await {
+                log::info!("Using IoT API to {label} for {device}");
+                iot.send_real(entry, commands).await?;
+                return Ok(());
+            }
         }
 
         anyhow::bail!("Unable to {label} for {device}: no LAN or IoT path available");
@@ -1128,6 +1173,7 @@ impl State {
             return Ok(settled);
         }
 
+        // A status request is a read, which `GOVEE_NO_IOT_CONTROL` allows.
         if let Some((iot, entry)) = self.iot_device(device).await {
             iot.request_status_update(entry)
                 .await
@@ -1137,13 +1183,102 @@ impl State {
         Ok(true)
     }
 
+    async fn wait_for_button_indicator_readback(
+        &self,
+        device_id: &str,
+        before_seq: u64,
+        timeout: Duration,
+    ) -> Option<crate::ble::ButtonIndicatorConfig> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(d) = self.device_by_id(device_id).await {
+                if d.hardware_settings.button_indicator_read_seq != before_seq {
+                    return d.hardware_settings.button_indicator;
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn refresh_button_indicator_via_iot(
+        self: &Arc<Self>,
+        device: &Device,
+        timeout: Duration,
+    ) -> Option<crate::ble::ButtonIndicatorConfig> {
+        let (iot, entry) = self.iot_device(device).await?;
+        let before_seq = self
+            .device_by_id(&device.id)
+            .await
+            .map(|d| d.hardware_settings.button_indicator_read_seq)
+            .unwrap_or(device.hardware_settings.button_indicator_read_seq);
+        if let Err(err) = iot
+            .send_real(entry, crate::ble::query_button_indicator().base64())
+            .await
+        {
+            log::debug!("Failed to query button indicator config for {device}: {err:#}");
+            return None;
+        }
+        self.wait_for_button_indicator_readback(&device.id, before_seq, timeout)
+            .await
+    }
+
     pub async fn device_set_button_indicator(
         self: &Arc<Self>,
         device: &Device,
         on: bool,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            device.pt_real_writable(),
+            "Unable to set button indicator to {on} for {device}: no LAN or IoT path available"
+        );
+        // The cached copy may be one the bridge wrote itself, but every such
+        // write started from a readback, so the app's indicator schedule in
+        // `tail` always comes from the lamp. Never write from a default: a
+        // zeroed tail clears that schedule.
+        let existing = self
+            .device_by_id(&device.id)
+            .await
+            .and_then(|d| d.hardware_settings.button_indicator)
+            .or(device.hardware_settings.button_indicator);
+
+        let mut cfg = match existing {
+            Some(cfg) => cfg,
+            None => {
+                if !device.pt_real_readable() {
+                    anyhow::bail!(
+                        "button indicator settings for {device} require AWS IoT so the \
+                         indicator schedule saved by the Govee app can be read before writing"
+                    );
+                }
+                match self
+                    .refresh_button_indicator_via_iot(device, Duration::from_secs(2))
+                    .await
+                {
+                    Some(fresh) => fresh,
+                    None => {
+                        if self.iot_device(device).await.is_some() {
+                            anyhow::bail!(
+                                "button indicator settings have not been read from {device} \
+                                 yet; requested current settings over IoT — retry shortly to \
+                                 preserve the indicator schedule"
+                            );
+                        }
+                        anyhow::bail!(
+                            "button indicator settings have not been read from {device} yet \
+                             and AWS IoT is not connected; refusing to overwrite the \
+                             indicator schedule"
+                        );
+                    }
+                }
+            }
+        };
+        cfg.on = on;
+
         let command =
-            Base64HexBytes::encode_for_sku(&device.sku, &crate::ble::SetButtonIndicator { on })?;
+            Base64HexBytes::encode_for_sku(&device.sku, &crate::ble::SetButtonIndicator(cfg))?;
         self.send_pt_real_lan_or_iot(
             device,
             command.base64(),
@@ -1152,7 +1287,7 @@ impl State {
         .await?;
         self.device_mut(&device.sku, &device.id)
             .await
-            .set_button_indicator(on);
+            .set_button_indicator(cfg);
         Ok(())
     }
 
@@ -1207,6 +1342,10 @@ impl State {
         label: &str,
         apply: F,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            device.pt_real_writable(),
+            "Unable to {label} for {device}: no LAN or IoT path available"
+        );
         let current = self.device_by_id(&device.id).await;
         let existing = current
             .as_ref()
@@ -1216,14 +1355,16 @@ impl State {
             .as_ref()
             .map(|d| d.radar_config_refresh_due())
             .unwrap_or_else(|| device.radar_config_refresh_due());
-        let iot_configured = device.has_iot_topic();
+        // Reading over AWS IoT is allowed for devices listed in
+        // `GOVEE_NO_IOT_CONTROL`; the write itself then goes over LAN.
+        let readable = device.pt_real_readable();
 
         // Only wait for a fresh `aa 47 01` IoT readback when the cache is
         // empty or older than the freshness window; normal edits rely on the
         // cached config kept fresh by `a3 5e 01` change-ACK readbacks so we do
         // not hold the device permit for 2 s on every motion adjustment.
         let needs_refresh = existing.is_none() || refresh_due;
-        let fresh = if iot_configured && needs_refresh {
+        let fresh = if readable && needs_refresh {
             self.refresh_radar_config_via_iot(device, Duration::from_secs(2))
                 .await
         } else {
@@ -1241,12 +1382,13 @@ impl State {
             }
             None => {
                 // Never synthesize a default schedule: `aa 47 01` carries both
-                // the user's app schedule and unit-specific opaque bytes that
-                // must be read back from the device before any write.
-                if !iot_configured {
+                // the user's app schedule and other bytes the Govee app saved
+                // with it, which must be read back from the device before any
+                // write.
+                if !readable {
                     anyhow::bail!(
                         "H2800 motion settings for {device} require AWS IoT so the current \
-                         schedule and firmware fields can be read before writing"
+                         schedule and the fields the Govee app saved can be read before writing"
                     );
                 }
                 if self.iot_device(device).await.is_some() {
@@ -1264,10 +1406,6 @@ impl State {
             }
         };
         apply(&mut cfg);
-        cfg.delay_seconds = cfg.delay_seconds.clamp(
-            crate::ble::H2800RadarConfig::MIN_DELAY_SECONDS,
-            crate::ble::H2800RadarConfig::MAX_DELAY_SECONDS,
-        );
 
         let command =
             Base64HexBytes::encode_for_sku(&device.sku, &crate::ble::SetH2800RadarConfig(cfg))?;
@@ -1414,19 +1552,11 @@ impl State {
             return Ok(());
         }
 
-        if device.iot_color_supported() {
+        if device.iot_api_supported() {
             if let Some(iot) = self.iot_for_command(device).await {
                 if let Some(info) = &device.undoc_device_info {
-                    match device.iot_color_frames(r, g, b) {
-                        Some(frames) => {
-                            log::info!("Using IoT API ptReal to set {device} color");
-                            iot.send_real(&info.entry, frames).await?;
-                        }
-                        None => {
-                            log::info!("Using IoT API to set {device} color");
-                            iot.set_color_rgb(&info.entry, r, g, b).await?;
-                        }
-                    }
+                    log::info!("Using IoT API to set {device} color");
+                    iot.set_color_rgb(&info.entry, r, g, b).await?;
                     self.device_mut(&device.sku, &device.id)
                         .await
                         .set_active_scene(None);
@@ -1757,12 +1887,61 @@ impl State {
         // check stabilizes. A still-empty result is left uncached so a device whose
         // metadata hasn't loaded yet isn't pinned to "no scenes".
         if !catalog.categories.is_empty() {
-            self.device_mut(&device.sku, &device.id)
-                .await
-                .set_scene_catalog(catalog.clone());
+            let names_by_code = self.scene_names_by_code(&device, &catalog.categories).await;
+            let mut canonical = self.device_mut(&device.sku, &device.id).await;
+            canonical.set_scene_catalog(catalog.clone());
+            canonical.set_scene_names_by_code(names_by_code);
         }
 
         Ok(catalog.categories)
+    }
+
+    /// Which scene of the catalog each scene code stands for, for reading the
+    /// scene a light reports. Both lists come from the response cache, as
+    /// fetching the catalog has just asked for them.
+    async fn scene_names_by_code(
+        &self,
+        device: &Device,
+        categories: &[SceneCatalogCategory],
+    ) -> HashMap<u16, String> {
+        let Ok(library) = GoveeUndocumentedApi::get_scenes_for_device(&device.sku).await else {
+            return HashMap::new();
+        };
+        let platform_scenes = match (
+            self.get_platform_client().await,
+            device.http_device_info.as_ref(),
+        ) {
+            (Some(client), Some(info)) => client.get_scene_caps(info).await.unwrap_or_default(),
+            _ => vec![],
+        };
+        index_scene_names_by_code(&library, &platform_scenes, categories)
+    }
+
+    /// A light has announced a change of mode without saying what to: ask it
+    /// for its status, which names the scene. Several changes in a row lead
+    /// to one request, after the last of them.
+    pub fn request_status_after_mode_change(self: &Arc<Self>, device_id: &str, count: u64) {
+        let state = self.clone();
+        let device_id = device_id.to_string();
+        tokio::spawn(async move {
+            sleep(MODE_CHANGE_SETTLE).await;
+            let Some(device) = state.device_by_id(&device_id).await else {
+                return;
+            };
+            if device.mode_change_count() != count {
+                return;
+            }
+            // Not `poll_iot_api`: that marks the device as polled, which
+            // would put off the regular poll of a light that is read through
+            // the Platform API
+            let Some((iot, entry)) = state.iot_device(&device).await else {
+                return;
+            };
+            log::debug!("Asking {device} for its status after a mode change");
+            if let Err(err) = iot.request_status_update(entry).await {
+                log::warn!("Asking {device} for its status after a mode change: {err:#}");
+            }
+        });
     }
 
     /// Fetches the scene catalog from the Govee API (no caching).
@@ -2049,6 +2228,74 @@ async fn scene_media_by_name(sku: &str) -> HashMap<String, (Vec<String>, Option<
     media
 }
 
+/// How long to wait after a light announces a change of mode before asking for
+/// its status. Longer than the time a status report is distrusted for after a
+/// command from the bridge (`SCENE_COMMAND_SETTLE` in device.rs).
+const MODE_CHANGE_SETTLE: Duration = Duration::from_secs(3);
+
+/// The code an H2800 reports for every scene set through the Platform API,
+/// which is how the bridge sets scenes first. A library scene with this code
+/// is not named from a report: the light may be playing any scene.
+const PLATFORM_API_SCENE_CODE: u16 = 100;
+
+/// Maps the scene codes of Govee's scene library to the names in `categories`,
+/// which are the ones Home Assistant offers.
+///
+/// The Platform API can name a scene differently from the library, so a
+/// library entry is matched to the Platform API's by `paramId` first, and by
+/// its own name otherwise. A code that would stand for two names is left out.
+fn index_scene_names_by_code(
+    library: &[LightEffectCategory],
+    platform_scenes: &[DeviceCapability],
+    categories: &[SceneCatalogCategory],
+) -> HashMap<u16, String> {
+    let offered: HashSet<&str> = categories
+        .iter()
+        .flat_map(|category| category.scenes.iter().map(|scene| scene.name.as_str()))
+        .collect();
+
+    let mut platform_name_by_param: HashMap<u64, &str> = HashMap::new();
+    for cap in platform_scenes {
+        if let Some(DeviceParameters::Enum { options }) = &cap.parameters {
+            for option in options {
+                if let Some(param_id) = option.value.get("paramId").and_then(JsonValue::as_u64) {
+                    platform_name_by_param
+                        .entry(param_id)
+                        .or_insert(option.name.as_str());
+                }
+            }
+        }
+    }
+
+    let mut names: HashMap<u16, &str> = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for scene in library.iter().flat_map(|category| &category.scenes) {
+        for effect in &scene.light_effects {
+            // Code 0 is a scene like any other: the H2800's "Sunrise"
+            if effect.scene_code == PLATFORM_API_SCENE_CODE {
+                continue;
+            }
+            let name = platform_name_by_param
+                .get(&u64::from(effect.scence_param_id))
+                .copied()
+                .unwrap_or(scene.scene_name.as_str());
+            if !offered.contains(name) {
+                continue;
+            }
+            let known = *names.entry(effect.scene_code).or_insert(name);
+            if known != name {
+                ambiguous.insert(effect.scene_code);
+            }
+        }
+    }
+
+    names
+        .into_iter()
+        .filter(|(code, _)| !ambiguous.contains(code))
+        .map(|(code, name)| (code, name.to_string()))
+        .collect()
+}
+
 /// Builds scene entries from the authoritative platform name list, attaching undoc
 /// icon/hint metadata where the name matches (case-insensitively). Every platform
 /// name yields exactly one entry; a name with no media match still appears with empty
@@ -2095,6 +2342,153 @@ mod tests {
                 }],
             }],
         }
+    }
+
+    /// One category of Govee's scene library, with `(name, [(paramId, code)])`
+    /// per scene
+    fn scene_library(scenes: &[(&str, &[(u32, u16)])]) -> Vec<LightEffectCategory> {
+        let scenes: Vec<JsonValue> = scenes
+            .iter()
+            .map(|(name, effects)| {
+                let effects: Vec<JsonValue> = effects
+                    .iter()
+                    .map(|(param_id, code)| {
+                        serde_json::json!({
+                            "scenceParamId": param_id,
+                            "scenceName": "",
+                            "scenceParam": "",
+                            "sceneCode": code,
+                            "specialEffect": [],
+                            "cmdVersion": 6,
+                            "sceneType": 6,
+                            "diyEffectCode": [],
+                            "diyEffectStr": "",
+                            "rules": [],
+                            "speedInfo": {},
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "sceneId": 1,
+                    "iconUrls": [],
+                    "sceneName": name,
+                    "analyticName": name,
+                    "sceneType": 6,
+                    "sceneCode": 0,
+                    "scenceCategoryId": 1,
+                    "popUpPrompt": 0,
+                    "scenesHint": "",
+                    "rule": {},
+                    "lightEffects": effects,
+                    "voiceUrl": "",
+                    "createTime": 0,
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!([{
+            "categoryId": 1,
+            "categoryName": "Life",
+            "scenes": scenes,
+        }]))
+        .unwrap()
+    }
+
+    fn platform_scene_options(options: &[(&str, u32)]) -> Vec<DeviceCapability> {
+        let options: Vec<JsonValue> = options
+            .iter()
+            .map(|(name, param_id)| {
+                serde_json::json!({"name": name, "value": {"id": 1, "paramId": param_id}})
+            })
+            .collect();
+        vec![serde_json::from_value(serde_json::json!({
+            "type": "devices.capabilities.dynamic_scene",
+            "instance": "lightScene",
+            "parameters": {"dataType": "ENUM", "options": options},
+        }))
+        .unwrap()]
+    }
+
+    fn offered_scenes(names: &[&str]) -> Vec<SceneCatalogCategory> {
+        vec![SceneCatalogCategory {
+            name: "All".to_string(),
+            scenes: names
+                .iter()
+                .map(|name| SceneCatalogEntry {
+                    name: name.to_string(),
+                    icon_urls: vec![],
+                    hint: None,
+                })
+                .collect(),
+        }]
+    }
+
+    /// The codes and ids are an H2800's. Home Assistant offers the Platform
+    /// API's names, so a scene the two sources name differently has to be
+    /// found by its id.
+    #[test]
+    fn scene_codes_map_to_the_names_home_assistant_offers() {
+        let library = scene_library(&[
+            ("Neon City", &[(44189, 33305)]),
+            ("Leisure", &[(44193, 33309)]),
+            ("Aurora", &[(44199, 33315), (44257, 33373)]),
+            ("Tomato Timer", &[(44657, 0)]),
+            ("Gone", &[(44300, 33400)]),
+        ]);
+        let platform = platform_scene_options(&[
+            ("Neon Town", 44189),
+            ("Aurora-A", 44199),
+            ("Aurora-B", 44257),
+        ]);
+        let offered = offered_scenes(&["Neon Town", "Leisure", "Aurora-A", "Aurora-B"]);
+
+        assert_eq!(
+            index_scene_names_by_code(&library, &platform, &offered),
+            HashMap::from([
+                (33305, "Neon Town".to_string()),
+                (33309, "Leisure".to_string()),
+                (33315, "Aurora-A".to_string()),
+                (33373, "Aurora-B".to_string()),
+            ])
+        );
+
+        // With no Platform API the library's own names are the ones offered
+        let offered = offered_scenes(&["Neon City", "Leisure", "Aurora"]);
+        assert_eq!(
+            index_scene_names_by_code(&library, &[], &offered),
+            HashMap::from([
+                (33305, "Neon City".to_string()),
+                (33309, "Leisure".to_string()),
+                (33315, "Aurora".to_string()),
+                (33373, "Aurora".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn scene_code_shared_by_two_names_is_left_out() {
+        let library = scene_library(&[
+            ("Sunrise", &[(1, 500)]),
+            ("Sunset", &[(2, 500)]),
+            ("Forest", &[(3, 212)]),
+            // What a light reports for any scene set through the Platform API
+            ("Party", &[(4, 100)]),
+        ]);
+        let offered = offered_scenes(&["Sunrise", "Sunset", "Forest", "Party"]);
+        assert_eq!(
+            index_scene_names_by_code(&library, &[], &offered),
+            HashMap::from([(212, "Forest".to_string())])
+        );
+    }
+
+    /// An H2800 reports `aa 05 04 00 00` for "Sunrise"
+    #[test]
+    fn scene_code_zero_is_named_too() {
+        let library = scene_library(&[("Sunrise", &[(1, 0)]), ("Sunset", &[(2, 1)])]);
+        let offered = offered_scenes(&["Sunrise", "Sunset"]);
+        assert_eq!(
+            index_scene_names_by_code(&library, &[], &offered),
+            HashMap::from([(0, "Sunrise".to_string()), (1, "Sunset".to_string())])
+        );
     }
 
     fn dynamic_scene_capability(instance: &str) -> DeviceCapability {
@@ -3019,7 +3413,7 @@ mod tests {
             duration_minutes: 15,
             days_mask: 0x9f,
             distance_code: crate::ble::H2800RadarConfig::DISTANCE_80CM,
-            delay_seconds: 120,
+            delay_seconds: 15,
             ..crate::ble::H2800RadarConfig::default()
         };
         {
@@ -3083,16 +3477,31 @@ mod tests {
                 .base64()
         );
 
-        // Button Indicator -> OFF
+        // Button Indicator -> OFF preserves schedule tail bytes from IoT readback
+        let indicator_tail = [0, 0, 0, 0, 0x17, 0x3b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        {
+            let mut d = state.device_mut("H2800", H2800_ID).await;
+            d.set_button_indicator_from_iot(crate::ble::ButtonIndicatorConfig {
+                on: true,
+                tail: indicator_tail,
+            });
+        }
         state
             .device_set_button_indicator(&device, false)
             .await
             .unwrap();
+        let expected_indicator = crate::ble::ButtonIndicatorConfig {
+            on: false,
+            tail: indicator_tail,
+        };
         assert_eq!(
             recv_lan_pt_real(&sock).await,
-            Base64HexBytes::encode_for_sku("H2800", &crate::ble::SetButtonIndicator { on: false })
-                .unwrap()
-                .base64()
+            Base64HexBytes::encode_for_sku(
+                "H2800",
+                &crate::ble::SetButtonIndicator(expected_indicator)
+            )
+            .unwrap()
+            .base64()
         );
         assert_eq!(
             state
@@ -3101,10 +3510,11 @@ mod tests {
                 .unwrap()
                 .hardware_settings
                 .button_indicator,
-            Some(false)
+            Some(expected_indicator)
         );
 
-        // Motion Mode ON -> preserves custom schedule/days/distance/delay!
+        // Motion Mode ON -> preserves custom schedule/days/distance and even an
+        // out-of-range delay_seconds (15s) reported by the lamp untouched.
         state.device_set_motion_mode(&device, true).await.unwrap();
         let expected_after_on = crate::ble::H2800RadarConfig {
             enabled: true,
@@ -3531,7 +3941,10 @@ mod tests {
             d.set_gradient_state_from_iot(true);
             d.set_power_memory_from_iot(2);
             d.set_brightness_pref_from_iot(50);
-            d.set_button_indicator_from_iot(true);
+            d.set_button_indicator_from_iot(crate::ble::ButtonIndicatorConfig {
+                on: true,
+                tail: [0; 16],
+            });
             d.set_radar_config_from_iot(crate::ble::H2800RadarConfig::default());
         }
         let hydrated_dev = state.device_by_id(HYDRATED_ID).await.unwrap();
@@ -3582,7 +3995,10 @@ mod tests {
             d.set_gradient_state_from_iot(true);
             d.set_power_memory(1);
             d.set_brightness_pref_from_iot(50);
-            d.set_button_indicator_from_iot(true);
+            d.set_button_indicator_from_iot(crate::ble::ButtonIndicatorConfig {
+                on: true,
+                tail: [0; 16],
+            });
             d.set_radar_config_from_iot(crate::ble::H2800RadarConfig::default());
         }
         let settings_only_dev = state.device_by_id(SETTINGS_ONLY_ID).await.unwrap();
@@ -3649,11 +4065,11 @@ mod tests {
     }
 
     /// Without AWS IoT (LAN-only), all radar mutations (`Motion Mode`,
-    /// `Motion Distance`, `Motion Timeout`) must be refused with zero LAN
-    /// packets so neither the user's app schedule nor unit-specific opaque
-    /// bytes can ever be overwritten.
+    /// `Motion Distance`, `Motion Timeout`) and Button Indicator writes must
+    /// be refused with zero LAN packets, so neither schedule saved by the
+    /// Govee app can be overwritten.
     #[tokio::test]
-    async fn h2800_without_iot_refuses_all_radar_writes() {
+    async fn h2800_without_iot_refuses_radar_and_button_indicator_writes() {
         const H2800_ID: &str = "H2:80:00:NO:IO:T0:00:01";
         let sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0))
             .await
@@ -3700,13 +4116,21 @@ mod tests {
             err.to_string().contains("require AWS IoT"),
             "unexpected error: {err:#}"
         );
+        let err = state
+            .device_set_button_indicator(&device, true)
+            .await
+            .expect_err("button indicator must be refused without AWS IoT readback");
+        assert!(
+            err.to_string().contains("require AWS IoT"),
+            "unexpected error: {err:#}"
+        );
 
         let mut buf = [0u8; 64];
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), sock.recv(&mut buf))
                 .await
                 .is_err(),
-            "refused no-IoT radar edits must emit zero LAN UDP packets"
+            "refused no-IoT radar and indicator edits must emit zero LAN UDP packets"
         );
     }
 
@@ -3789,10 +4213,11 @@ mod tests {
         );
     }
 
-    /// Listing a zone-toggle device in `GOVEE_NO_IOT_CONTROL` must bypass AWS
-    /// IoT for both zone and gradient toggles and fall through to Platform API.
+    /// Listing a device in `GOVEE_NO_IOT_CONTROL` keeps every write off AWS
+    /// IoT (zone and gradient toggles fall through to the Platform API,
+    /// hardware settings to LAN), while reads over AWS IoT carry on.
     #[tokio::test]
-    async fn zone_and_gradient_toggles_respect_no_iot_control() {
+    async fn no_iot_control_reads_over_iot_but_writes_only_over_lan() {
         use std::sync::atomic::Ordering;
 
         struct RestoreNoIotControl(Option<String>);
@@ -3853,9 +4278,9 @@ mod tests {
             .expect("GOVEE_NO_IOT_CONTROL must bypass IoT for gradientToggle too");
         assert_eq!(captured.lock().await.len(), 2);
 
-        // With `GOVEE_NO_IOT_CONTROL`, no LAN, and no Platform API, the 4
-        // synthetic zone/gradient switches must not be emitted (every press
-        // would fail), while IoT-only hardware/radar settings still appear.
+        // With `GOVEE_NO_IOT_CONTROL`, no LAN, and no Platform API, all 4
+        // synthetic zone/gradient switches and all 7 hardware/radar entities
+        // must be omitted (no LAN path and IoT control is opted out).
         let mut no_lan_no_platform = Device::new("H2800", H2800_NO_IOT_ID);
         no_lan_no_platform.set_undoc_device_info(test_undoc_entry("H2800", H2800_NO_IOT_ID), None);
         {
@@ -3880,6 +4305,13 @@ mod tests {
             "wallWashingLightToggle",
             "deskLightToggle",
             "gradientToggle",
+            "power-memory",
+            "brightness-pref",
+            "onetap-adjust",
+            "buttonIndicator",
+            "motionMode",
+            "motion-distance",
+            "motion-timeout",
         ] {
             let uid = format!("gv2mqtt-{id}-{suffix}");
             assert!(
@@ -3887,8 +4319,269 @@ mod tests {
                 "GOVEE_NO_IOT_CONTROL without LAN or Platform must omit {uid}"
             );
         }
-        assert!(uids.contains(format!("gv2mqtt-{id}-power-memory").as_str()));
-        assert!(uids.contains(format!("gv2mqtt-{id}-motionMode").as_str()));
+
+        // With `GOVEE_NO_IOT_CONTROL`, LAN, and an IoT topic, every entity can
+        // be written over LAN, and the motion settings can be read over IoT
+        // first, so all 7 hardware entities and the 4 toggles are announced.
+        let lan_device = crate::lan_api::LanDevice {
+            ip: "127.0.0.1".parse().unwrap(),
+            device: H2800_NO_IOT_ID.to_string(),
+            sku: "H2800".to_string(),
+            ble_version_hard: String::new(),
+            ble_version_soft: String::new(),
+            wifi_version_hard: String::new(),
+            wifi_version_soft: String::new(),
+        };
+        let mut lan_with_topic = no_lan_no_platform.clone();
+        lan_with_topic.set_lan_device(lan_device.clone());
+        let mut lan_entities = crate::hass_mqtt::instance::EntityList::new();
+        crate::hass_mqtt::enumerator::enumerate_entities_for_device(
+            &lan_with_topic,
+            &state,
+            &mut lan_entities,
+        )
+        .await
+        .expect("enumeration with LAN must succeed");
+        let lan_uids: std::collections::BTreeSet<&str> =
+            lan_entities.unique_ids().into_iter().collect();
+        for suffix in [
+            "ambientLightToggle",
+            "wallWashingLightToggle",
+            "deskLightToggle",
+            "gradientToggle",
+            "power-memory",
+            "brightness-pref",
+            "onetap-adjust",
+            "buttonIndicator",
+            "motionMode",
+            "motion-distance",
+            "motion-timeout",
+        ] {
+            let uid = format!("gv2mqtt-{id}-{suffix}");
+            assert!(
+                lan_uids.contains(uid.as_str()),
+                "GOVEE_NO_IOT_CONTROL with LAN and an IoT topic must expose {uid}"
+            );
+        }
+
+        // With LAN but no IoT topic, nothing can be read first, so the motion
+        // settings are not announced; the blind settings still are.
+        let mut lan_no_topic = Device::new("H2800", H2800_NO_IOT_ID);
+        lan_no_topic.set_undoc_device_info(
+            test_undoc_entry_with_settings("H2800", H2800_NO_IOT_ID, "{}"),
+            None,
+        );
+        lan_no_topic.set_lan_device(lan_device.clone());
+        assert!(!lan_no_topic.pt_real_readable());
+        let mut no_topic_entities = crate::hass_mqtt::instance::EntityList::new();
+        crate::hass_mqtt::enumerator::enumerate_entities_for_device(
+            &lan_no_topic,
+            &state,
+            &mut no_topic_entities,
+        )
+        .await
+        .expect("enumeration with LAN and no topic must succeed");
+        let no_topic_uids: std::collections::BTreeSet<&str> =
+            no_topic_entities.unique_ids().into_iter().collect();
+        for suffix in ["power-memory", "brightness-pref", "onetap-adjust"] {
+            let uid = format!("gv2mqtt-{id}-{suffix}");
+            assert!(no_topic_uids.contains(uid.as_str()), "must expose {uid}");
+        }
+        for suffix in ["motionMode", "motion-distance", "motion-timeout"] {
+            let uid = format!("gv2mqtt-{id}-{suffix}");
+            assert!(!no_topic_uids.contains(uid.as_str()), "must omit {uid}");
+        }
+
+        // Reads still go over AWS IoT for a listed device. The test client is
+        // not linked to a broker, so each publish fails, and the error shows
+        // that the read was attempted.
+        let err = state
+            .poll_pt_real_status(&device)
+            .await
+            .expect_err("listed devices still read hardware settings over IoT");
+        assert!(
+            format!("{err:#}").contains("iot.send_real(hardware settings)"),
+            "unexpected error: {err:#}"
+        );
+        let err = state
+            .refresh_status_after_recalibration(&device, Some(50))
+            .await
+            .expect_err("listed devices still read status over IoT");
+        assert!(
+            format!("{err:#}").contains("iot.request_status_update(recalibration)"),
+            "unexpected error: {err:#}"
+        );
+        let ack_queries = crate::service::iot::settings_change_ack_readbacks_from_json(
+            &device,
+            r#"{
+                "sku": "H2800",
+                "device": "H2:80:00:NO:IO:TC:00:01",
+                "cmd": "ptReal",
+                "state": {},
+                "op": { "command": ["o14BAAAAAAAAAAAAAAAAAAAAAPw="] }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ack_queries,
+            crate::ble::query_h2800_radar_config().base64(),
+            "change-ACK readbacks are reads and stay on for listed devices"
+        );
+
+        // Writes never go over AWS IoT for a listed device without LAN.
+        let err = state.device_set_power_memory(&device, 1).await.expect_err(
+            "hardware settings write without LAN must not use IoT under GOVEE_NO_IOT_CONTROL",
+        );
+        assert!(
+            err.to_string().contains("no LAN or IoT path available"),
+            "unexpected error: {err:#}"
+        );
+        let err = state
+            .device_set_motion_mode(&device, true)
+            .await
+            .expect_err("motion mode write without LAN must not use IoT");
+        assert!(
+            err.to_string().contains("no LAN or IoT path available"),
+            "unexpected error: {err:#}"
+        );
+        let err = state
+            .device_set_button_indicator(&device, true)
+            .await
+            .expect_err("button indicator write without LAN must not use IoT");
+        assert!(
+            err.to_string().contains("no LAN or IoT path available"),
+            "unexpected error: {err:#}"
+        );
+        let indicator_ack = Base64HexBytes::with_bytes(vec![0x33, 0x48, 0x00]).base64();
+        let ack_queries = crate::service::iot::settings_change_ack_readbacks_from_json(
+            &device,
+            &format!(
+                r#"{{
+                    "sku": "H2800",
+                    "device": "H2:80:00:NO:IO:TC:00:01",
+                    "cmd": "ptReal",
+                    "state": {{}},
+                    "op": {{ "command": ["{}"] }}
+                }}"#,
+                indicator_ack[0]
+            ),
+        )
+        .unwrap();
+        assert_eq!(ack_queries, crate::ble::query_button_indicator().base64());
+
+        // With LAN, the motion settings are written over LAN from the copy
+        // read over IoT, keeping the schedule.
+        let sock = tokio::net::UdpSocket::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind ephemeral loopback UDP socket");
+        crate::lan_api::set_test_cmd_port(H2800_NO_IOT_ID, sock.local_addr().unwrap().port());
+        let custom = crate::ble::H2800RadarConfig {
+            enabled: false,
+            start_hour: 8,
+            start_minute: 30,
+            duration_hours: 10,
+            duration_minutes: 15,
+            days_mask: 0x9f,
+            distance_code: crate::ble::H2800RadarConfig::DISTANCE_80CM,
+            delay_seconds: 45,
+            ..crate::ble::H2800RadarConfig::default()
+        };
+        {
+            let mut d = state.device_mut("H2800", H2800_NO_IOT_ID).await;
+            d.set_lan_device(lan_device);
+            d.set_radar_config_from_iot(custom);
+        }
+        let device = state.device_by_id(H2800_NO_IOT_ID).await.unwrap();
+        state
+            .device_set_motion_mode(&device, true)
+            .await
+            .expect("listed device with LAN writes motion settings over LAN");
+        let after_on = crate::ble::H2800RadarConfig {
+            enabled: true,
+            ..custom
+        };
+        assert_eq!(
+            recv_lan_pt_real(&sock).await,
+            Base64HexBytes::encode_for_sku("H2800", &crate::ble::SetH2800RadarConfig(after_on))
+                .unwrap()
+                .base64()
+        );
+
+        // When the copy is old, the bridge tries to read it again over IoT.
+        // If that gets no answer, the cached copy is written.
+        {
+            let mut d = state.device_mut("H2800", H2800_NO_IOT_ID).await;
+            d.hardware_settings.radar_config_read_at =
+                Some(chrono::Utc::now() - chrono::Duration::minutes(10));
+        }
+        let device = state.device_by_id(H2800_NO_IOT_ID).await.unwrap();
+        state
+            .device_set_motion_distance(&device, crate::ble::H2800RadarConfig::DISTANCE_150CM)
+            .await
+            .expect("a failed readback falls back to the cached copy");
+        assert_eq!(
+            recv_lan_pt_real(&sock).await,
+            Base64HexBytes::encode_for_sku(
+                "H2800",
+                &crate::ble::SetH2800RadarConfig(crate::ble::H2800RadarConfig {
+                    distance_code: crate::ble::H2800RadarConfig::DISTANCE_150CM,
+                    ..after_on
+                })
+            )
+            .unwrap()
+            .base64()
+        );
+
+        // The Button Indicator is written over LAN from the copy read over
+        // IoT, keeping the schedule the Govee app saved after the on/off byte.
+        let indicator_tail = [0, 0, 0, 0, 0x17, 0x3b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        {
+            let mut d = state.device_mut("H2800", H2800_NO_IOT_ID).await;
+            d.set_button_indicator_from_iot(crate::ble::ButtonIndicatorConfig {
+                on: true,
+                tail: indicator_tail,
+            });
+        }
+        let device = state.device_by_id(H2800_NO_IOT_ID).await.unwrap();
+        state
+            .device_set_button_indicator(&device, false)
+            .await
+            .expect("listed device with LAN writes the indicator over LAN");
+        assert_eq!(
+            recv_lan_pt_real(&sock).await,
+            Base64HexBytes::encode_for_sku(
+                "H2800",
+                &crate::ble::SetButtonIndicator(crate::ble::ButtonIndicatorConfig {
+                    on: false,
+                    tail: indicator_tail,
+                })
+            )
+            .unwrap()
+            .base64()
+        );
+
+        // With no copy read yet, the bridge asks over IoT and, without an
+        // answer, refuses instead of writing a zeroed schedule.
+        {
+            let mut d = state.device_mut("H2800", H2800_NO_IOT_ID).await;
+            d.hardware_settings.button_indicator = None;
+        }
+        let device = state.device_by_id(H2800_NO_IOT_ID).await.unwrap();
+        let err = state
+            .device_set_button_indicator(&device, true)
+            .await
+            .expect_err("no indicator write before a readback");
+        assert!(
+            err.to_string().contains("have not been read"),
+            "unexpected error: {err:#}"
+        );
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), sock.recv(&mut buf))
+                .await
+                .is_err(),
+            "a refused indicator write must emit zero LAN UDP packets"
+        );
     }
 
     /// When Govee is unreachable at startup, `serve.rs` populates
@@ -3959,7 +4652,7 @@ mod tests {
         };
         let fresh_from_app = crate::ble::H2800RadarConfig {
             reserved_head: [0, 0, 0, 1, 0],
-            reserved_mid: 5,
+            next_weekday: 5,
             start_hour: 9,
             duration_hours: 12,
             ..stale

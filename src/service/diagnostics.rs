@@ -83,6 +83,8 @@ pub struct DeviceReport {
     pub in_platform_api: bool,
     pub in_govee_account: bool,
     pub has_iot_topic: Option<bool>,
+    /// What the bridge decided, which can differ from the account's lack of a
+    /// Wi-Fi name: a device that Govee's cloud lists is treated as reachable
     pub bluetooth_only: Option<bool>,
     pub has_lan_status: bool,
     pub has_iot_status: bool,
@@ -263,7 +265,7 @@ fn describe(device: &Device) -> DeviceReport {
         in_platform_api: device.http_device_info.is_some(),
         in_govee_account: device.undoc_device_info.is_some(),
         has_iot_topic: settings.map(|s| s.topic.is_some()),
-        bluetooth_only: settings.map(|s| s.wifi_name.is_none()),
+        bluetooth_only: device.is_ble_only_device(),
         has_lan_status: device.lan_device_status.is_some(),
         has_iot_status: device.iot_device_status.is_some(),
         capabilities,
@@ -362,6 +364,31 @@ mod test {
             assert!(report.contains(useful), "{useful} missing from {report}");
         }
         assert!(report.contains(r#""value":6"#), "{report}");
+    }
+
+    /// A device Govee's cloud lists is reached through the cloud, whatever the
+    /// account says about its Wi-Fi: the report gives the bridge's own decision
+    /// (wez/govee2mqtt#760 reports, an H7093 that works over the LAN)
+    #[test]
+    fn a_device_the_platform_api_lists_is_not_reported_bluetooth_only() {
+        let id = "AA:BB:CC:DD:EE:FF:70:93";
+        let mut device = Device::new("H7093", id);
+        device.set_http_device_info(
+            from_json(
+                json!({
+                    "sku": "H7093",
+                    "device": id,
+                    "type": "devices.types.light",
+                    "capabilities": []
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(describe(&device).bluetooth_only, Some(false));
+
+        // Nothing is known about a device that has no source at all
+        assert_eq!(describe(&Device::new("H7093", id)).bluetooth_only, None);
     }
 
     #[test]

@@ -75,9 +75,19 @@ You do not need to set `mqtt_host` or a password by hand.
 
 ## Two-factor authentication
 
-1. Start with `govee_2fa_code` empty. Govee emails you a code.
-2. Paste it into `govee_2fa_code`. Codes expire after about 15 minutes.
-3. Restart. After login succeeds, remove the code from the configuration.
+If Govee asks for a verification code, it emails you one and this app waits
+for it. Nothing is added to Home Assistant until then.
+
+1. Open the **Govee** panel in the sidebar, or choose **Open web UI** on this
+   app's page.
+2. Enter the code from the email. Codes expire after about 15 minutes.
+
+No restart is needed. If the code is rejected or no email arrives, use
+**Send again** on the same page. Govee can ask for a code again later; the page
+then shows the same form. When that happens while the app is running, devices
+keep working over the local network
+and the API key; Tap-to-Run shortcuts and a reconnect of Govee's live updates
+wait for the code.
 
 ## Reporting a problem
 

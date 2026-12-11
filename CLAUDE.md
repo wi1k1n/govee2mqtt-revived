@@ -147,13 +147,15 @@ LAN API (UDP)                     ───┘          └───────
                                                 └──> HTTP API + web UI (port 8056)
 ```
 
-Startup order, in `src/commands/serve.rs`: Platform API discovery, then account
-("undoc") discovery plus IoT, then LAN discovery (10 s wait), then the poll
-loop, then the Home Assistant MQTT integration, then the HTTP server. Each API
+Startup order, in `src/commands/serve.rs`: the HTTP servers, then Platform API
+discovery, then account ("undoc") discovery plus IoT, then LAN discovery (10 s
+wait), then the poll loop, then the Home Assistant MQTT integration. Each API
 is optional. If Govee cannot be reached (no connection, timeout or 5xx), the
 last device list fetched in the past week is used, and AWS IoT starts once a
-login succeeds. Otherwise, such as a wrong password or a 2FA prompt, a failed
-first discovery exits the process (upstream #76). Cloud discovery repeats every 600 s.
+login succeeds. A 2FA prompt makes startup wait for the code (see **2FA**).
+Otherwise, such as a wrong password, a failed first discovery exits the process
+(upstream #76). Cloud discovery repeats every 600 s; account discovery repeats
+once after 120 s when a sign-in failed right after a 2FA code was entered.
 
 ### Source map
 
@@ -166,6 +168,7 @@ first discovery exits the process (upstream #76). Cloud discovery repeats every 
 | `src/service/quirks.rs` | Per-SKU overrides |
 | `src/service/hass.rs` | Local MQTT client, command router, HA registration |
 | `src/service/iot.rs` | AWS IoT client and status subscriber |
+| `src/service/account_login.rs` | State of the account sign-in, and the hand-off of a 2FA code from the web page |
 | `src/service/coordinator.rs` | Per-device serialization of control, follow-up poll |
 | `src/service/diagnostics.rs` | The sanitized "Report a problem" data. It ends up in public issues: add only approved items |
 | `src/service/poll_backoff.rs` | Pauses status polling after "too many requests" |
@@ -237,9 +240,14 @@ replies on `4002`, commands to device port `4003`. Must be enabled per device in
 the Govee app, and needs host networking. Status queries retry a bounded number
 of times, and a per-device circuit breaker backs off unresponsive devices.
 
-**2FA.** On login status 454 the bridge asks Govee to email a code, which the
-user supplies as `GOVEE_2FA_CODE`. Do not negative-cache those failures
-(`NoCacheError`).
+**2FA.** On login status 454 the bridge asks Govee to email a code, and
+`serve` waits for the user to enter it on the web page
+(`service/account_login.rs`, `/api/login`), at startup and in the periodic
+discovery. `GOVEE_2FA_CODE` remains for one-off commands. Only the task that
+signs in may ask for an email (`for_sign_in`); every other user of the account
+is made with `not_for_sign_in`, as a new code makes the previous one useless.
+While waiting there is no automatic retry, for the same reason. Do not
+negative-cache those failures (`NoCacheError`).
 
 **BLE**. There is no BLE client, and BLE-only devices are not controllable.
 `ble.rs` encodes and decodes BLE-format frames that are carried over LAN or IoT
@@ -272,9 +280,7 @@ what Govee's metadata gets wrong.
 - Modifiers include `with_color_temp_range`, `with_iot_api_support`, and
   `with_platform_temperature_sensor_units`; see the file for the rest.
 - A device with no quirk gets **no IoT control** (`iot_api_supported()` is
-  false), so commands go over LAN or the slower Platform API. The exception is
-  color on models listed in `color_needs_iot`. Where a model also ignores the
-  usual IoT color command, `iot_color_frames` gives the `ptReal` frames.
+  false), so commands go over LAN or the slower Platform API.
 - A quirk's explicit color temperature range overrides the Platform API. The
   generic `DEFAULT_COLOR_TEMP_RANGE` yields to a usable Platform API range,
   unless the quirk avoids the Platform API.

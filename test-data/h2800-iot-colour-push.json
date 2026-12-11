@@ -1,0 +1,21 @@
+{
+  "proType": 2,
+  "sku": "H2800",
+  "device": "AA:BB:CC:DD:EE:FF:11:22",
+  "softVersion": "1.00.21",
+  "wifiSoftVersion": "1.01.14",
+  "wifiHardVersion": "1.07.00",
+  "cmd": "colorwc",
+  "type": 0,
+  "pactType": 1,
+  "pactCode": 1,
+  "state": {
+    "color": {
+      "r": 0,
+      "g": 255,
+      "b": 0
+    },
+    "colorTemInKelvin": 0,
+    "result": 1
+  }
+}

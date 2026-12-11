@@ -1,5 +1,67 @@
 # Changelog
 
+## Thirty-fifth pre-release
+
+- Sync boxes such as the H6604 get an HDMI Input dropdown (not tried on a real box)
+- The H7171 kettle's cloud status is read again
+- H6054: the right brightness is shown
+- H7073: colour control (not tried on a real lamp)
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Thirty-fourth pre-release
+
+- The Status sensor no longer fills Home Assistant's database with attributes that change every poll
+- H1270: the main and halo switches no longer flip back after a command
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Thirty-third pre-release
+
+- The tile beside a device's name on the web page switches it on and off
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Thirty-second pre-release
+
+- The web page says "Bluetooth only" for such devices and hides controls that cannot work
+- The web page says Govee reports no status for groups
+- The web page tile shows a colour temperature when there is one
+- The problem report and startup log describe Bluetooth-only devices as the bridge sees them
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Thirty-first pre-release
+
+- Groups whose scene list Govee answers with an empty message are no longer left out of Home Assistant
+- A scene list that cannot be fetched costs a device only its Mode/Scene dropdown
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Thirtieth pre-release
+
+- H2800: scenes sent over the local network now look right
+- H2800: "Sunrise" picked in the Govee app now shows its name
+- Translated option names are matched by Govee's own key
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Twenty-ninth pre-release
+
+- Enter the Govee verification code on the web page, with no restart; the Govee
+  2FA Code setting is removed
+- A scene picked in the Govee app now shows in Home Assistant (needs your Govee
+  account login)
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
+## Twenty-eighth pre-release
+
+- H607C, H60B0, H60B2: a color sent while the lamp is off is no longer lost
+- H6104: removed the color trials, which the strip ignored
+
+Details: https://github.com/fleshinachair/govee2mqtt-revived/blob/main/RELEASE_NOTES.md
+
 ## Twenty-seventh pre-release
 
 - Second trial for H6104 colour, sent in the strip's own command format

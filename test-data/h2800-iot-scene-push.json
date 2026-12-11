@@ -1,0 +1,22 @@
+{
+  "proType": 2,
+  "sku": "H2800",
+  "device": "AA:BB:CC:DD:EE:FF:11:22",
+  "softVersion": "1.00.21",
+  "wifiSoftVersion": "1.01.14",
+  "wifiHardVersion": "1.07.00",
+  "cmd": "ptReal",
+  "type": 1,
+  "transaction": "v_1700000000000000",
+  "pactType": 1,
+  "pactCode": 1,
+  "state": {
+    "result": 1
+  },
+  "op": {
+    "command": [
+      "owoAAAAAAAAAAAAAAAAAAAAAAKk=",
+      "MwUAAAAAAAAAAAAAAAAAAAAAADY="
+    ]
+  }
+}

@@ -684,6 +684,42 @@ fn status_summary(state: Option<&DeviceState>, now: DateTime<Utc>) -> String {
     .to_string()
 }
 
+/// The times at which a state was read. They change on every poll.
+const STATE_TIMESTAMPS: [&str; 2] = ["updated", "mode_updated"];
+
+/// What the Status sensor publishes besides its state.
+///
+/// Home Assistant records a new row for the sensor whenever its attributes
+/// differ from the last ones, and each set is a few kilobytes. With the times
+/// at which the device was last read in them, every poll made a new set: one
+/// light filled gigabytes of the recorder's database (wez/govee2mqtt#758).
+/// Without them the attributes change only when the device does.
+fn status_attributes(
+    iot: impl Serialize,
+    lan: impl Serialize,
+    http: impl Serialize,
+    platform_metadata: impl Serialize,
+    platform_state: impl Serialize,
+    overall: impl Serialize,
+) -> JsonValue {
+    let mut attributes = json!({
+        "iot": iot,
+        "lan": lan,
+        "http": http,
+        "platform_metadata": platform_metadata,
+        "platform_state": platform_state,
+        "overall": overall,
+    });
+    for key in ["iot", "lan", "http", "overall"] {
+        if let Some(state) = attributes.get_mut(key).and_then(JsonValue::as_object_mut) {
+            for stamp in STATE_TIMESTAMPS {
+                state.remove(stamp);
+            }
+        }
+    }
+    attributes
+}
+
 #[async_trait]
 impl EntityInstance for DeviceStatusDiagnostic {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
@@ -713,14 +749,14 @@ impl EntityInstance for DeviceStatusDiagnostic {
 
         let summary = status_summary(device_state.as_ref(), Utc::now());
 
-        let attributes = json!({
-            "iot": iot_state,
-            "lan": lan_state,
-            "http": http_state,
-            "platform_metadata": platform_metadata,
-            "platform_state": platform_state,
-            "overall": device_state,
-        });
+        let attributes = status_attributes(
+            &iot_state,
+            &lan_state,
+            &http_state,
+            platform_metadata,
+            platform_state,
+            &device_state,
+        );
 
         self.sensor.notify_state(client, &summary).await?;
         if let Some(topic) = &self.sensor.json_attributes_topic {
@@ -1424,6 +1460,58 @@ mod test {
             source: "TEST",
             updated,
         }
+    }
+
+    /// wez/govee2mqtt#758: a poll that finds nothing changed must publish the
+    /// same attributes as the last one, or the recorder stores a new set
+    #[test]
+    fn status_attributes_do_not_change_when_only_the_time_does() {
+        let earlier = Utc::now() - chrono::Duration::seconds(30);
+        let later = Utc::now();
+        let attributes = |at| {
+            let mut read = state(Some(true), at);
+            read.mode = Some(5);
+            read.mode_updated = Some(at);
+            status_attributes(
+                Some(&read),
+                Some(&read),
+                Some(&read),
+                json!({"sku": "H6006", "capabilities": []}),
+                json!({"capabilities": []}),
+                Some(&read),
+            )
+        };
+
+        let (first, second) = (attributes(earlier), attributes(later));
+        assert_eq!(first, second);
+
+        let text = first.to_string();
+        assert!(!text.contains("updated"), "{text}");
+        // What the device reported is still there
+        assert_eq!(first["lan"]["source"], "TEST");
+        assert_eq!(first["overall"]["mode"], 5);
+        assert_eq!(first["platform_metadata"]["sku"], "H6006");
+    }
+
+    /// A change in what the device reports is still a change
+    #[test]
+    fn status_attributes_change_when_the_device_does() {
+        let now = Utc::now();
+        let mut dim = state(Some(true), now);
+        dim.brightness = 10;
+        let mut bright = dim.clone();
+        bright.brightness = 90;
+        let attributes = |read: &DeviceState| {
+            status_attributes(
+                None::<&DeviceState>,
+                Some(read),
+                None::<&DeviceState>,
+                JsonValue::Null,
+                JsonValue::Null,
+                Some(read),
+            )
+        };
+        assert_ne!(attributes(&dim), attributes(&bright));
     }
 
     #[test]

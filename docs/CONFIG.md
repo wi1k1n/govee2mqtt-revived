@@ -24,7 +24,7 @@ your credentials before your first run:
 |---|---|----------|-------|-------|
 |`--govee-email`|`GOVEE_EMAIL`|`govee_email`|*(none)*|Your Govee account email|
 |`--govee-password`|`GOVEE_PASSWORD`|`govee_password`|*(none)*|Your Govee account password|
-|`--govee-2fa-code`|`GOVEE_2FA_CODE`|`govee_2fa_code`|*(none)*|Emailed verification code, only needed if your account has 2FA. See below.|
+|`--govee-2fa-code`|`GOVEE_2FA_CODE`|*(none)*|*(none)*|Emailed verification code, for one-off commands. The service takes it on its web page. See below.|
 |`--api-key`|`GOVEE_API_KEY`|`govee_api_key`|*(none)*|Your Govee API key ([get one here](https://developer.govee.com/reference/apply-you-govee-api-key))|
 
 *Concerned about sharing your credentials? See [Privacy](PRIVACY.md) for
@@ -32,43 +32,51 @@ details on how your data is used.*
 
 ### Two-factor authentication (2FA)
 
-If your Govee account requires two-factor authentication:
+If your Govee account requires two-factor authentication, Govee asks for a
+verification code when Govee2MQTT signs in (status **454**). Govee2MQTT then
+has Govee email you a code and waits for it. Until it has signed in, nothing is
+announced to Home Assistant.
 
-1. **Start without a code.** Leave `govee_2fa_code` or `GOVEE_2FA_CODE` unset and
-   start Govee2MQTT. On status **454**, it requests a code by email. Retries for
-   the same account reuse that request for 15 minutes.
-2. **Set the code.** In Home Assistant, paste it into `govee_2fa_code`. In
-   Docker, set `GOVEE_2FA_CODE` in your `.env`. Govee codes expire after
-   **about 15 minutes**.
-3. **Restart Govee2MQTT.** Restart the Home Assistant add-on or Docker container
-   to retry login with the code. After login succeeds, remove the code from the
-   saved configuration. The running process also clears its copy.
+1. **Open the web page.** In Home Assistant, the **Govee** panel in the
+   sidebar, or **Open web UI** on the app's page. In Docker,
+   `http://<host>:8056`.
+2. **Enter the code** from the email. Govee codes expire after **about 15
+   minutes**.
 
-If Govee returns status **454** or **455** with a configured code, clear it and
-restart without one. This clears the cached email request, so the next no-code
-454 can request another. Codes from Govee's web store (Shopify) use a different
-`clientId` and may fail here with status 455. Use the code requested by
+No restart is needed, and the code is not saved anywhere.
+
+**If the code is rejected, or no email arrives,** use **Send again** on the
+same page. It can be used once a minute. After a code is entered the page
+takes the next one a few seconds later, and up to a minute later after several
+in a row. Each new code makes the previous one
+useless, so enter the newest. Codes from Govee's web store (Shopify) use a
+different `clientId` and may be rejected here. Use the code requested by
 Govee2MQTT.
 
-**If no email arrives.** Two warnings can appear and they mean different things.
+While it waits for a code, Govee2MQTT does not try to sign in again by itself,
+as that could have Govee send another email.
+
+**Two warnings in the log** mean different things.
 
 `Could not request a Govee 2FA verification code` means the request never
-reached Govee, so no code was sent. Restart to retry it right away.
+reached Govee, so no code was sent. Use **Send again**.
 
 `Govee 2FA verification request outcome unknown, assuming the code was sent`
 means Govee answered but the reply was unreadable or reported a failure. A code
-may well be sitting in your inbox already. Govee2MQTT will not request another
-one for 15 minutes, because a second code invalidates the first — so restarting
-inside that window will not send a new email.
+may well be sitting in your inbox already. Check there first, and use **Send
+again** if nothing has come after a minute.
 
-In both cases the 2FA instructions above still apply and `govee_2fa_code` is
-still the setting to fill in. Do **not** follow the "remove your Govee API
-credentials" suggestion that appears further down that log message — that
-disables cloud control entirely and is not the fix for a 2FA prompt.
+**`GOVEE_2FA_CODE`** is still read at startup. It is meant for one-off commands
+such as `govee list`, which have no web page: run the command once to have the
+code emailed, then again with the code set. If the service finds a code there
+and Govee rejects it, it asks for a new one and waits at the web page.
 
 > **Note on token refresh:** Govee's session tokens last days, sometimes weeks.
-> When a later login requires 2FA, repeat the steps above. If Home Assistant
-> stops seeing Govee devices, check the add-on logs for status 454 or 455.
+> When a later sign-in requires a code, the web page asks for it again. Devices
+> keep working over the local network and the API key meanwhile, and live
+> updates continue while their connection holds. Until the code is entered the
+> account's device list is not refreshed, live updates cannot reconnect, and
+> Tap-to-Run shortcuts fail.
 
 ## LAN API Control
 
@@ -219,8 +227,10 @@ instead, and keep your account for Tap-to-Run and room names.
 This needs the Platform API key. Commands to a listed device are slower and
 count against Govee's request limit. LAN control, where a device has it, is
 still used first. A few model-specific features, such as the separate lights of
-the H1270 and H1250 and the H2800's hardware and motion settings (when LAN is
-not used), are not exposed by the Platform API and still use AWS IoT.
+the H1270 and H1250, are only possible over AWS IoT and still use it.
+
+A listed device is still read over AWS IoT. The H2800's hardware and motion
+settings are then written only over LAN, and are not offered without LAN.
 
 ## Wrong number of segments
 

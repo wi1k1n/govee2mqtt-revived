@@ -27,7 +27,7 @@ Govee hardware, so your report counts. "It works" is useful too.
 
 | You have | Try | Tell us |
 |---|---|---|
-| A Govee account with 2FA | [Enter the emailed code](docs/CONFIG.md#two-factor-authentication-2fa), then restart a few times | Whether it asks for a new code again |
+| A Govee account with 2FA | [Enter the emailed code](docs/CONFIG.md#two-factor-authentication-2fa) on the web page, then restart a few times | Whether the page asked for it, and whether it asks for a new code again |
 | Tap-to-Run shortcuts | Activate one from Home Assistant | Whether they are listed and work |
 | H6022, H6065, H6066, H6052, H6092, H610A, H6079 or H70C4 | Choose several effects | Whether the light actually changes |
 | H66A1, or a startup failure on wez's version | Start the add-on | Whether it starts |
@@ -66,6 +66,61 @@ New in the fourth pre-release:
 | Any device | Open the web page, choose **Report a problem** | Whether the report loads, shows nothing private, and the GitHub page opens filled in |
 | Tap-to-Run shortcuts | Run one | Whether it still works |
 
+New in the thirty-fifth pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| A sync box (H6604) with an API key | Pick each HDMI input from the new `HDMI Input` dropdown | Whether the box changes input, and whether the dropdown follows when you change it on the box. If not, use Report a problem on the web page |
+| H7171 kettle | Look at the log after a few minutes | Whether the decoding error that came about once a minute is gone |
+| H6054 | Set brightness to 50% and 100% in Home Assistant | Whether the slider shows what you set |
+| H7073 with the account sign-in | Change the colour in Home Assistant | Whether the lamp follows |
+
+New in the thirty-fourth pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| Any light with its Status sensor shown in Home Assistant | After a day, look at the database size under Settings, System, Storage, or at the sensor's history | Whether the Status sensor still adds many rows |
+| H1270 | Switch main and halo on and off from Home Assistant | Whether each switch stays where you put it |
+
+New in the thirty-third pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| Any light | On the bridge's web page, click the tile beside its name, then click it again | Whether the light switches, whether the tile changes at once, and whether the power switch beside it agrees |
+
+New in the thirty-second pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| Bluetooth-only devices, or a group made in the Govee app | Open the bridge's web page | Whether each is labelled, and has no controls that cannot work |
+| A light set to a colour temperature | Look at its tile on the web page | Whether the tile is white, as in Home Assistant, not an old colour |
+
+New in the thirty-first pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| A Govee API key and a group made in the Govee app (DreamView or group control) | Restart the bridge | Whether the group appears in Home Assistant, and whether its scenes are listed |
+
+New in the thirtieth pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| H2800 with LAN control and no Govee API key | Choose several scenes in Home Assistant, including Siren | Whether each looks as it does in the Govee app |
+| H2800 with a Govee account login | With the phone's Bluetooth off, pick Sunrise in the Govee app | Whether **Scene Info** in Home Assistant names it |
+
+New in the twenty-ninth pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| A Govee account with 2FA, on the Home Assistant add-on | When Govee asks for a code, enter it through the **Govee** panel in the sidebar | Whether the form loads and accepts the code there, and your devices appear afterwards |
+| A Govee account login and a light with scenes | With the phone's Bluetooth off, pick a scene in the Govee app | Your model, and whether **Scene Info** in Home Assistant names the scene |
+
+New in the twenty-eighth pre-release:
+
+| You have | Try | Tell us |
+|---|---|---|
+| H607C, H60B0 or H60B2 with LAN control | Run a music mode, switch the lamp off, then turn it on with a color | Whether it comes on in that color, and the same with a color temperature |
+
 New in the twenty-seventh pre-release:
 
 | You have | Try | Tell us |
@@ -94,7 +149,7 @@ New in the twenty-third pre-release:
 
 | You have | Try | Tell us |
 |---|---|---|
-| A LAN light you can remove and add again in the Govee app | Remove it, restart the bridge, add it again, and wait about 20 minutes | Whether its name and effects appear without a restart |
+| A LAN light you can remove and add again in the Govee app | Remove it, restart the bridge, add it again, and wait about 25 minutes | Whether its name and effects appear without a restart |
 
 New in the twenty-second pre-release:
 

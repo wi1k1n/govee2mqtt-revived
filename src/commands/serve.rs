@@ -1,19 +1,21 @@
 use crate::lan_api::Client as LanClient;
 use crate::opt_env_var;
 use crate::platform_api::{DeviceType, GoveeApiClient};
+use crate::service::account_login::{AccountLogin, LoginAction};
 use crate::service::device::Device;
 use crate::service::hass::{lan_offline_unavailable_enabled, spawn_hass_integration};
-use crate::service::http::{run_http_server, run_ingress_server};
+use crate::service::http::{bind_http_server, run_ingress_server, serve_http};
 use crate::service::iot::start_iot_client;
 use crate::service::platform_mqtt::{resolve_ca_location, start_platform_mqtt_client};
 use crate::service::state::StateHandle;
-use crate::undoc_api::{AccountDevices, GoveeUndocumentedApi};
+use crate::undoc_api::{two_factor_prompt, AccountDevices, GoveeUndocumentedApi, TwoFactorPrompt};
 use crate::version_info::govee_version;
 use crate::UndocApiArguments;
 use anyhow::Context;
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use tokio::time::{sleep, Duration};
@@ -173,19 +175,15 @@ async fn enumerate_devices_via_platform_api(
     Ok(())
 }
 
+/// Reads the account's devices and rooms. Returns whether Govee was reached;
+/// when it was not, its last known device list was used. `needs_start` is for
+/// the first call, which has the AWS IoT client still to start.
 async fn enumerate_devices_via_undo_api(
     state: StateHandle,
-    client: Option<GoveeUndocumentedApi>,
+    client: &GoveeUndocumentedApi,
+    needs_start: bool,
     args: &UndocApiArguments,
-) -> anyhow::Result<()> {
-    let (client, needs_start) = match client {
-        Some(client) => (client, true),
-        None => match state.get_undoc_client().await {
-            Some(client) => (client, false),
-            None => return Ok(()),
-        },
-    };
-
+) -> anyhow::Result<bool> {
     log::info!("Querying undocumented API for device + room list");
     let AccountDevices {
         account,
@@ -212,6 +210,7 @@ async fn enumerate_devices_via_undo_api(
         }
     }
 
+    let reached = account.is_some();
     match account {
         // Not yet started, because Govee could not be reached at startup
         Some(acct) if needs_start || state.get_iot_client().await.is_none() => {
@@ -223,7 +222,107 @@ async fn enumerate_devices_via_undo_api(
              Live updates from Govee start once it can be reached again."
         ),
     }
-    Ok(())
+    Ok(reached)
+}
+
+/// Signs in to the Govee account with `attempt`, which returns whether Govee
+/// was reached. When Govee wants a verification code, this waits for the web
+/// page to supply one, or to ask for another email with `resend`, instead of
+/// failing. It does not try again by itself meanwhile: each try without a code
+/// can have Govee send a new email, and a new code makes the previous one
+/// useless.
+///
+/// Any other outcome is returned at once, whether or not a code was asked for
+/// before it: a failure that is not about the code would not be mended by
+/// another one. The periodic discovery then tries again soon.
+async fn sign_in_with_page<A, AFut, R, RFut>(
+    login: &AccountLogin,
+    mut client: GoveeUndocumentedApi,
+    mut attempt: A,
+    mut resend: R,
+) -> anyhow::Result<()>
+where
+    A: FnMut(GoveeUndocumentedApi) -> AFut,
+    AFut: Future<Output = anyhow::Result<bool>>,
+    R: FnMut(GoveeUndocumentedApi) -> RFut,
+    RFut: Future<Output = anyhow::Result<()>>,
+{
+    // A code from GOVEE_2FA_CODE may be left over from an earlier sign-in
+    let mut code_is_from_configuration = client.has_code();
+    let mut code_was_entered = false;
+
+    loop {
+        let prompt = match attempt(client.clone()).await {
+            Ok(true) => {
+                login.signed_in();
+                return Ok(());
+            }
+            Ok(false) => {
+                // The saved device list was used. The next discovery tries
+                // again, and asks for a code again if Govee still wants one.
+                login.retrying(code_was_entered);
+                return Ok(());
+            }
+            Err(err) => match two_factor_prompt(&err) {
+                Some(TwoFactorPrompt::CodeRejected) if code_is_from_configuration => {
+                    log::warn!(
+                        "Govee rejected the verification code from GOVEE_2FA_CODE, \
+                         so the sign-in is tried again without it. Remove it from \
+                         the configuration."
+                    );
+                    code_is_from_configuration = false;
+                    client = client.with_code(None);
+                    continue;
+                }
+                Some(prompt) => {
+                    log::warn!("{err:#}");
+                    prompt
+                }
+                None => {
+                    login.retrying(code_was_entered);
+                    return Err(err);
+                }
+            },
+        };
+        code_is_from_configuration = false;
+        login.code_required(prompt);
+
+        loop {
+            match login.wait_for_action().await {
+                LoginAction::Code(code) => {
+                    code_was_entered = true;
+                    client = client.with_code(Some(code));
+                    break;
+                }
+                LoginAction::Resend => match resend(client.clone()).await {
+                    Ok(()) => login.resend_finished(true),
+                    Err(err) => {
+                        log::warn!("Could not request a Govee 2FA verification code: {err:#}");
+                        login.resend_finished(false);
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// [`sign_in_with_page`] for the real account
+async fn sign_in_and_enumerate(
+    state: &StateHandle,
+    client: GoveeUndocumentedApi,
+    at_startup: bool,
+    args: &UndocApiArguments,
+) -> anyhow::Result<()> {
+    sign_in_with_page(
+        state.account_login(),
+        client,
+        |client| {
+            let state = state.clone();
+            async move { enumerate_devices_via_undo_api(state, &client, at_startup, args).await }
+        },
+        |client| async move { client.resend_2fa_code().await },
+    )
+    .await
 }
 
 const ISSUE_76_EXPLANATION: &str = "\
@@ -243,8 +342,40 @@ impl ServeCommand {
         log::info!("Starting service. version {}", govee_version());
         let state = Arc::new(crate::service::state::State::new());
 
+        // The web page comes first: it is where a verification code for the
+        // Govee account is entered, which the sign-in below may wait for.
+        let http_listener = bind_http_server(self.http_addr, self.http_port)
+            .await
+            .with_context(|| {
+                format!(
+                    "Starting HTTP service on {}:{}",
+                    self.http_addr, self.http_port
+                )
+            })?;
+        let http_server = tokio::spawn(serve_http(state.clone(), http_listener));
+
+        // Set by the add-on; the web page still works without it
+        match opt_env_var::<u16>("GOVEE_INGRESS_PORT") {
+            Ok(Some(port)) if port != 0 => {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = run_ingress_server(state, port).await {
+                        log::error!("{err:#}");
+                    }
+                });
+            }
+            Ok(_) => {}
+            Err(err) => log::warn!("ignoring GOVEE_INGRESS_PORT: {err:#}"),
+        }
+
         // First, use the HTTP APIs to determine the list of devices and
         // their names.
+
+        // Said before the Platform API is asked, so that a web page opened
+        // meanwhile knows a sign-in is coming
+        if args.undoc_args.api_client().is_ok() {
+            state.account_login().signing_in();
+        }
 
         if let Ok(client) = args.api_args.api_client() {
             if let Err(err) =
@@ -272,12 +403,10 @@ impl ServeCommand {
             });
         }
         if let Ok(client) = args.undoc_args.api_client() {
-            if let Err(err) = enumerate_devices_via_undo_api(
-                state.clone(),
-                Some(client.clone()),
-                &args.undoc_args,
-            )
-            .await
+            // Home Assistant is told about the devices only after this, so
+            // that they are named from the account's list
+            if let Err(err) =
+                sign_in_and_enumerate(&state, client.clone(), true, &args.undoc_args).await
             {
                 anyhow::bail!(
                     "Error during initial undoc API discovery: {err:#}\n{ISSUE_76_EXPLANATION}"
@@ -286,16 +415,26 @@ impl ServeCommand {
 
             // only record the client after we've completed the
             // initial undoc disco attempt
-            state.set_undoc_client(client.with_code(None)).await;
+            state.set_undoc_client(client.not_for_sign_in()).await;
 
             // spawn periodic discovery task
             let state = state.clone();
             let args = args.undoc_args.clone();
             tokio::spawn(async move {
                 loop {
-                    sleep(Duration::from_secs(600)).await;
+                    // Sooner after a sign-in that could not be completed,
+                    // as someone may be waiting at the web page for it
+                    let wait = if state.account_login().take_retry_soon() {
+                        120
+                    } else {
+                        600
+                    };
+                    sleep(Duration::from_secs(wait)).await;
+                    let Some(client) = state.get_undoc_client().await else {
+                        continue;
+                    };
                     if let Err(err) =
-                        enumerate_devices_via_undo_api(state.clone(), None, &args).await
+                        sign_in_and_enumerate(&state, client.for_sign_in(), false, &args).await
                     {
                         log::error!("Error during periodic undoc API discovery: {err:#}");
                     }
@@ -395,6 +534,11 @@ impl ServeCommand {
                         "  5) The hardware version of the device is too old to enable the LAN API."
                     );
                 }
+            } else if device.is_ble_only_device() == Some(true) {
+                log::info!(
+                    "  Bluetooth only: this bridge cannot read or control it, \
+                    so it gets no entities in Home Assistant."
+                );
             } else if device.http_device_info.is_none() {
                 log::warn!("  Unknown device type. Cannot map to Home Assistant.");
                 if state.get_platform_client().await.is_none() {
@@ -440,27 +584,246 @@ impl ServeCommand {
             }
         }
 
-        // Set by the add-on; the web page still works without it
-        match opt_env_var::<u16>("GOVEE_INGRESS_PORT") {
-            Ok(Some(port)) if port != 0 => {
-                let state = state.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = run_ingress_server(state, port).await {
-                        log::error!("{err:#}");
-                    }
-                });
+        http_server.await.context("the HTTP server task ended")
+    }
+}
+
+#[cfg(test)]
+mod sign_in_test {
+    use super::*;
+    use crate::service::account_login::LoginPhase;
+    use crate::undoc_api::two_factor_error_for_test;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    fn client() -> GoveeUndocumentedApi {
+        GoveeUndocumentedApi::new("a@b.com", "pw")
+    }
+
+    async fn never_resend(_: GoveeUndocumentedApi) -> anyhow::Result<()> {
+        panic!("no email should be asked for")
+    }
+
+    /// Waits until the sign-in asks the web page for a code
+    async fn until_asked(login: &AccountLogin) -> Option<TwoFactorPrompt> {
+        until(|| login.status().state == LoginPhase::CodeRequired).await;
+        login.status().prompt
+    }
+
+    /// Lets the sign-in run until `done`. Fails rather than hangs if that
+    /// never comes, as when the sign-in returned early.
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..100_000 {
+            if done() {
+                return;
             }
-            Ok(_) => {}
-            Err(err) => log::warn!("ignoring GOVEE_INGRESS_PORT: {err:#}"),
+            tokio::task::yield_now().await;
+        }
+        panic!("the sign-in did not get there");
+    }
+
+    /// One answer per attempt, in order; records whether each had a code
+    struct Script {
+        answers: Mutex<Vec<anyhow::Result<bool>>>,
+        had_code: Mutex<Vec<bool>>,
+    }
+
+    impl Script {
+        fn new(mut answers: Vec<anyhow::Result<bool>>) -> Self {
+            answers.reverse();
+            Self {
+                answers: Mutex::new(answers),
+                had_code: Mutex::new(vec![]),
+            }
         }
 
-        run_http_server(state.clone(), self.http_addr, self.http_port)
+        async fn attempt(&self, client: GoveeUndocumentedApi) -> anyhow::Result<bool> {
+            self.had_code.lock().unwrap().push(client.has_code());
+            self.answers
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("more attempts than the test expects")
+        }
+
+        fn had_code(&self) -> Vec<bool> {
+            self.had_code.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_code_from_the_page_finishes_the_sign_in() {
+        let login = AccountLogin::default();
+        let script = Script::new(vec![
+            Err(two_factor_error_for_test(TwoFactorPrompt::CodeSent)),
+            Ok(true),
+        ]);
+
+        let (result, _) = tokio::join!(
+            sign_in_with_page(&login, client(), |c| script.attempt(c), never_resend),
+            async {
+                assert_eq!(until_asked(&login).await, Some(TwoFactorPrompt::CodeSent));
+                login.submit_code("123456").unwrap();
+            }
+        );
+
+        result.unwrap();
+        assert_eq!(login.status().state, LoginPhase::SignedIn);
+        assert_eq!(script.had_code(), [false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_code_asks_again() {
+        let login = AccountLogin::default();
+        let script = Script::new(vec![
+            Err(two_factor_error_for_test(TwoFactorPrompt::CodeSent)),
+            Err(two_factor_error_for_test(TwoFactorPrompt::CodeRejected)),
+            Ok(true),
+        ]);
+
+        let (result, _) = tokio::join!(
+            sign_in_with_page(&login, client(), |c| script.attempt(c), never_resend),
+            async {
+                until_asked(&login).await;
+                login.submit_code("111111").unwrap();
+                until_asked(&login).await;
+                assert_eq!(login.status().prompt, Some(TwoFactorPrompt::CodeRejected));
+                assert!(
+                    login.submit_code("222222").is_err(),
+                    "too soon after the last"
+                );
+                login.age_last_code_for_test(Duration::from_secs(5));
+                login.submit_code("222222").unwrap();
+            }
+        );
+
+        result.unwrap();
+        assert_eq!(login.status().state, LoginPhase::SignedIn);
+        assert_eq!(script.had_code(), [false, true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_stale_configured_code_is_dropped_once() {
+        let login = AccountLogin::default();
+        let script = Script::new(vec![
+            Err(two_factor_error_for_test(TwoFactorPrompt::CodeRejected)),
+            Err(two_factor_error_for_test(TwoFactorPrompt::CodeSent)),
+            Ok(true),
+        ]);
+        let configured = client().with_code(Some("old".to_string()));
+
+        let (result, _) = tokio::join!(
+            sign_in_with_page(&login, configured, |c| script.attempt(c), never_resend),
+            async {
+                assert_eq!(
+                    until_asked(&login).await,
+                    Some(TwoFactorPrompt::CodeSent),
+                    "the stale code must lead to a new email, not to a rejection"
+                );
+                login.submit_code("123456").unwrap();
+            }
+        );
+
+        result.unwrap();
+        assert_eq!(script.had_code(), [true, false, true]);
+    }
+
+    #[tokio::test]
+    async fn resend_asks_govee_and_reports_failure() {
+        let login = AccountLogin::default();
+        let script = Script::new(vec![
+            // No email is recent, so asking for one is allowed at once
+            Err(two_factor_error_for_test(TwoFactorPrompt::CodeRejected)),
+            Ok(true),
+        ]);
+        let resends = AtomicUsize::new(0);
+        let resend = |_: GoveeUndocumentedApi| async {
+            match resends.fetch_add(1, Ordering::SeqCst) {
+                0 => anyhow::bail!("no connection"),
+                _ => Ok(()),
+            }
+        };
+
+        let (result, _) = tokio::join!(
+            sign_in_with_page(&login, client(), |c| script.attempt(c), resend),
+            async {
+                assert_eq!(
+                    until_asked(&login).await,
+                    Some(TwoFactorPrompt::CodeRejected)
+                );
+                login.request_resend().unwrap();
+                until(|| login.status().prompt == Some(TwoFactorPrompt::CodeNotSent)).await;
+                // Nothing was sent, so there is nothing to wait for
+                assert_eq!(login.status().resend_in, 0);
+
+                login.request_resend().unwrap();
+                until(|| login.status().prompt == Some(TwoFactorPrompt::CodeSent)).await;
+                assert!(login.request_resend().is_err(), "an email just went out");
+
+                login.submit_code("123456").unwrap();
+            }
+        );
+
+        result.unwrap();
+        assert_eq!(resends.load(Ordering::SeqCst), 2);
+        assert_eq!(login.status().state, LoginPhase::SignedIn);
+    }
+
+    /// A failure that is not about the code would not be mended by another
+    /// code, so the page must not go on asking for one
+    #[tokio::test]
+    async fn a_failure_after_the_code_does_not_ask_again() {
+        for failure in [Ok(false), Err(anyhow::anyhow!("device list unreadable"))] {
+            let expect_err = failure.is_err();
+            let login = AccountLogin::default();
+            let script = Script::new(vec![
+                Err(two_factor_error_for_test(TwoFactorPrompt::CodeSent)),
+                failure,
+            ]);
+
+            let (result, _) = tokio::join!(
+                sign_in_with_page(&login, client(), |c| script.attempt(c), never_resend),
+                async {
+                    until_asked(&login).await;
+                    login.submit_code("111111").unwrap();
+                }
+            );
+
+            assert_eq!(result.is_err(), expect_err);
+            assert_eq!(login.status().state, LoginPhase::Retrying);
+            // Someone may be waiting at the page, so once, and only once
+            assert!(login.take_retry_soon());
+            assert!(!login.take_retry_soon());
+            assert_eq!(script.had_code(), [false, true]);
+        }
+    }
+
+    #[tokio::test]
+    async fn another_failure_is_returned_without_waiting() {
+        let login = AccountLogin::default();
+        login.signing_in();
+        let script = Script::new(vec![Err(anyhow::anyhow!("wrong password"))]);
+
+        let err = sign_in_with_page(&login, client(), |c| script.attempt(c), never_resend)
             .await
-            .with_context(|| {
-                format!(
-                    "Starting HTTP service on {}:{}",
-                    self.http_addr, self.http_port
-                )
-            })
+            .unwrap_err();
+
+        assert_eq!(format!("{err:#}"), "wrong password");
+        assert_eq!(login.status().state, LoginPhase::Retrying);
+        // Each try is a login at Govee, so this keeps the usual pace
+        assert!(!login.take_retry_soon());
+    }
+
+    #[tokio::test]
+    async fn a_saved_list_does_not_wait() {
+        let login = AccountLogin::default();
+        login.signing_in();
+        let script = Script::new(vec![Ok(false)]);
+
+        sign_in_with_page(&login, client(), |c| script.attempt(c), never_resend)
+            .await
+            .unwrap();
+
+        assert_eq!(login.status().state, LoginPhase::Retrying);
     }
 }

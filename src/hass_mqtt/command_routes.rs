@@ -39,6 +39,7 @@ command_routes! {
     HUMIDIFIER_SET_TARGET_ROUTE = "gv2mqtt/humidifier/:id/set-target";
     SET_TEMPERATURE_ROUTE = "gv2mqtt/:id/set-temperature/:instance/:units";
     SET_MODE_SCENE_ROUTE = "gv2mqtt/:id/set-mode-scene";
+    SET_HDMI_SOURCE_ROUTE = "gv2mqtt/:id/set-hdmi-source";
     SET_MUSIC_PALETTE_ROUTE = "gv2mqtt/:id/set-music-palette";
     FAN_SET_PERCENTAGE_ROUTE = "gv2mqtt/fan/:id/set-percentage";
     FAN_COMMAND_ROUTE = "gv2mqtt/fan/:id/command";

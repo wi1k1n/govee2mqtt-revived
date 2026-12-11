@@ -1,6 +1,6 @@
 name: "Govee to MQTT (Revived-wi1k1n)"
 image: ghcr.io/wi1k1n/govee2mqtt-revived
-version: "2026.12.05.2035-wi1k1n.1"
+version: "2026.12.10.1336-wi1k1n.1"
 slug: govee2mqtt_revived_wi1k1n
 description: Control Govee Devices (wi1k1n fork with H2800 LAN support)
 url: https://github.com/wi1k1n/govee2mqtt-revived
@@ -39,7 +39,6 @@ schema:
   http_port: "port?"
   govee_email: "str?"
   govee_password: "password?"
-  govee_2fa_code: "password?"
   govee_api_key: "password?"
   mqtt_host: "str?"
   mqtt_port: "int?"

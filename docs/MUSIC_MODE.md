@@ -104,8 +104,9 @@ Notes:
   this topic is deliberately not bound to that entity.
 - The LAN `devStatus` poll keeps reporting the last static colour while
   the device dances; the reliable "am I in music mode?" signal is the
-  `mode` field from AWS IoT status pushes (see the `mode`/`mode_updated`
-  fields on the state topic).
+  `mode` field from AWS IoT status pushes (see the `mode` attribute of the
+  device's Status sensor; it carries no times, which would make Home Assistant
+  record a new set of attributes on every poll).
 
 ## Supported devices
 

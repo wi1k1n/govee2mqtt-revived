@@ -463,22 +463,33 @@ impl PacketManager {
             },
         ));
 
-        all_codecs.push(packet!(
+        all_codecs.push(PacketCodec::new(
             &["H2800"],
-            SetButtonIndicator,
-            SetButtonIndicator,
-            0x33,
-            0x48,
-            on,
+            |value: &SetButtonIndicator| Ok(value.0.encode_frame(0x33)),
+            |data| {
+                // The lamp acknowledges every indicator change, from the
+                // bridge or the app, with an all-zero `33 48 00 ...` frame.
+                // It says nothing about the new state, so leave it Generic,
+                // like the other settings change ACKs, rather than show it
+                // as a write that turns the indicator off.
+                anyhow::ensure!(
+                    !is_zero_payload_ack(data),
+                    "button indicator change ACK, not a write"
+                );
+                let cfg = ButtonIndicatorConfig::decode_frame(data, 0x33)?;
+                Ok(GoveeBlePacket::SetButtonIndicator(SetButtonIndicator(cfg)))
+            },
         ));
 
-        all_codecs.push(packet!(
+        all_codecs.push(PacketCodec::new(
             &["H2800"],
-            NotifyButtonIndicator,
-            NotifyButtonIndicator,
-            0xaa,
-            0x48,
-            on,
+            |value: &NotifyButtonIndicator| Ok(value.0.encode_frame(0xaa)),
+            |data| {
+                let cfg = ButtonIndicatorConfig::decode_frame(data, 0xaa)?;
+                Ok(GoveeBlePacket::NotifyButtonIndicator(
+                    NotifyButtonIndicator(cfg),
+                ))
+            },
         ));
 
         all_codecs.push(PacketCodec::new(
@@ -695,8 +706,10 @@ const SCENE_PREFIX_RULES: &[ScenePrefixRules] = &[
     // starts with 0x0a. The lamp wants those bytes as they are: with the
     // generic 0x02 in front it plays a different animation. Scenes with no
     // parameters keep the generic form, which was not tried without it.
+    // The H2800 library is the same type. With 0x02 in front its "Siren"
+    // showed plain blue; unchanged, it matched the Govee app by eye.
     ScenePrefixRules {
-        skus: &["H607C"],
+        skus: &["H607C", "H2800"],
         line_prefix: 0xa3,
         header: None,
         prefixes: &[(&[0x0a], &[0x0a]), (&[], &[0x02])],
@@ -1291,17 +1304,57 @@ pub struct NotifyBrightnessPref {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct TriggerOneTapAdjust {}
 
-/// Toggles the physical button indicator LED (`33 48 <0|1>`).
+/// Physical button indicator LED configuration (`33 48 <0|1> <tail...>` write,
+/// `aa 48 <0|1> <tail...>` readback).
+///
+/// Bytes `3..=18` hold the indicator schedule saved by the Govee app (for
+/// example `17 3b` = 23:59 at bytes `7..=8`). A write of `33 48 <on>` with a
+/// zeroed tail clears it, so `tail` is read back first and written back
+/// verbatim.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct SetButtonIndicator {
+pub struct ButtonIndicatorConfig {
     pub on: bool,
+    /// Opaque trailing bytes `3..=18` preserved verbatim across writes.
+    pub tail: [u8; 16],
 }
 
-/// Reported physical button indicator LED state (`aa 48 <0|1>`).
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct NotifyButtonIndicator {
-    pub on: bool,
+impl ButtonIndicatorConfig {
+    fn encode_frame(&self, head: u8) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(20);
+        bytes.push(head);
+        bytes.push(0x48);
+        bytes.push(btoi(self.on));
+        bytes.extend_from_slice(&self.tail);
+        finish(bytes)
+    }
+
+    fn decode_frame(data: &[u8], expected_head: u8) -> anyhow::Result<Self> {
+        let Ok(
+            &[head, 0x48, on @ (0 | 1), t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, _xor],
+        ) = <&[u8; 20]>::try_from(data)
+        else {
+            anyhow::bail!("unexpected layout for button indicator frame");
+        };
+        anyhow::ensure!(
+            head == expected_head,
+            "unexpected head byte for button indicator frame"
+        );
+        Ok(Self {
+            on: on == 1,
+            tail: [
+                t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15,
+            ],
+        })
+    }
 }
+
+/// Toggles the physical button indicator LED (`33 48 <0|1> <tail...>`).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct SetButtonIndicator(pub ButtonIndicatorConfig);
+
+/// Reported physical button indicator LED state (`aa 48 <0|1> <tail...>`).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct NotifyButtonIndicator(pub ButtonIndicatorConfig);
 
 /// Motion Mode / mmWave radar configuration on the H2800 (`33 47 01 ...` write,
 /// `aa 47 01 ...` readback).
@@ -1313,7 +1366,9 @@ pub struct NotifyButtonIndicator {
 /// - bytes 9..=10: `start_hour` (`0..=23`), `start_minute` (`0..=59`)
 /// - bytes 11..=12: `duration_hours`, `duration_minutes` (`end - start`, not end clock time)
 /// - byte 13: weekday repeat bitmask (`0x00` or `0x80 | (Mon<<0 .. Sun<<6)`)
-/// - byte 14: opaque byte preserved verbatim (observed as `0x00` or `0x05`)
+/// - byte 14: weekday of the schedule's next activation (`1` = Mon .. `7` = Sun;
+///   `0` also seen), written by the Govee app when the schedule is saved and
+///   preserved verbatim
 /// - byte 15: `distance_code` (`2` = 80cm, `3` = 1.5m)
 /// - bytes 16..=17: `delay_seconds` (u16 LE; firmware accepts `30..=900` s)
 /// - byte 18: opaque trailing byte preserved verbatim
@@ -1335,7 +1390,7 @@ pub struct H2800RadarConfig {
     pub duration_hours: u8,
     pub duration_minutes: u8,
     pub days_mask: u8,
-    pub reserved_mid: u8,
+    pub next_weekday: u8,
     pub distance_code: u8,
     pub delay_seconds: u16,
     pub reserved_tail: u8,
@@ -1365,7 +1420,7 @@ impl H2800RadarConfig {
             self.duration_hours,
             self.duration_minutes,
             self.days_mask,
-            self.reserved_mid,
+            self.next_weekday,
             self.distance_code,
             dlo,
             dhi,
@@ -1375,7 +1430,7 @@ impl H2800RadarConfig {
 
     fn decode_frame(data: &[u8], expected_head: u8) -> anyhow::Result<Self> {
         let Ok(
-            &[head, 0x47, 0x01, r3, r4, r5, r6, r7, enabled @ (0 | 1), start_hour, start_minute, duration_hours, duration_minutes, days_mask, reserved_mid, distance_code, dlo, dhi, reserved_tail, _xor],
+            &[head, 0x47, 0x01, r3, r4, r5, r6, r7, enabled @ (0 | 1), start_hour, start_minute, duration_hours, duration_minutes, days_mask, next_weekday, distance_code, dlo, dhi, reserved_tail, _xor],
         ) = <&[u8; 20]>::try_from(data)
         else {
             anyhow::bail!("unexpected layout for H2800 radar config frame");
@@ -1399,7 +1454,7 @@ impl H2800RadarConfig {
             duration_hours,
             duration_minutes,
             days_mask,
-            reserved_mid,
+            next_weekday,
             distance_code,
             delay_seconds: u16::from_le_bytes([dlo, dhi]),
             reserved_tail,
@@ -1436,20 +1491,30 @@ pub fn query_h2800_radar_config() -> Base64HexBytes {
 /// Returns the readback query frame (`aa ...`) to send over AWS IoT when a
 /// hardware settings change notification arrives without the new value.
 ///
-/// When settings are edited in the Govee phone app, the device pushes a
-/// zero-payload frame (`a3 5e 01 ...` for radar/motion edits, `33 48 00 ...`
-/// for button indicator, `33 41 00 ...` for power-off memory, `33 4b 00 ...`
-/// for ambient brightness preference) without an unsolicited `aa ...` status
-/// frame. Note that `33 48 00 ...` also matches the IoT echo of the bridge's
-/// own "button indicator off" write (`SetButtonIndicator { on: false }`),
-/// which costs one confirming `aa 48` readback and cannot loop because `aa ...`
-/// readbacks never emit `a3 5e` or `33 ...`.
+/// When settings are edited in the Govee phone app or written by the bridge,
+/// the device pushes a zero-payload frame (`a3 5e 01 ...` for phone-app radar
+/// edits, `33 47 00 ...` for the bridge's own radar writes, `33 48 00 ...` for
+/// button indicator, `33 41 00 ...` for power-off memory, `33 4b 00 ...` for
+/// ambient brightness preference) without an unsolicited `aa ...` status
+/// frame. Note that `33 48 00 ...` also matches the IoT echo of a zero-tail
+/// "button indicator off" write (`SetButtonIndicator`), which costs one
+/// confirming `aa 48` readback and cannot loop because `aa ...` readbacks
+/// never emit `a3 5e` or `33 ...`.
+/// Whether `data` is a 20-byte frame with nothing after its register bytes:
+/// `<head> <register> 00 ... 00 <xor>`, the shape of a settings change ACK.
+fn is_zero_payload_ack(data: &[u8]) -> bool {
+    matches!(data, [_, _, payload @ .., _xor] if data.len() == 20 && payload.iter().all(|&b| b == 0))
+}
+
 pub fn settings_change_ack_readback_query(data: &[u8]) -> Option<Base64HexBytes> {
     let Ok(frame): Result<&[u8; 20], _> = data.try_into() else {
         return None;
     };
     match frame {
         [0xa3, 0x5e, 0x01, tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
+            Some(query_h2800_radar_config())
+        }
+        [0x33, 0x47, 0x00, tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
             Some(query_h2800_radar_config())
         }
         [0x33, 0x48, 0x00, tail @ .., _xor] if tail.iter().all(|&b| b == 0) => {
@@ -1549,6 +1614,38 @@ pub enum GoveeBlePacket {
 #[derive(Debug)]
 pub struct Base64HexBytes(HexBytes);
 
+/// What a light says it is showing, from the `aa 05 <mode> …` frame of its
+/// status report.
+///
+/// A scene is `aa 05 04 <code>`, with the code in the byte order
+/// [`SetSceneCode`] sends it in. Seen on an H2800: `aa 05 04 19 82` while
+/// playing the scene with code 33305 (0x8219), picked in the Govee app. A
+/// scene set through the Platform API reads as code 100 there instead,
+/// whichever scene it is. A solid colour is `aa 05 15` on the H2800, H607C
+/// and H7020.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightModeReport {
+    Scene(u16),
+    Other(u8),
+}
+
+impl LightModeReport {
+    fn parse(frame: &[u8]) -> Option<Self> {
+        if frame.len() != 20 {
+            return None;
+        }
+        let (checksum, body) = frame.split_last()?;
+        if calculate_checksum(body) != *checksum {
+            return None;
+        }
+        match body {
+            [0xaa, 0x05, 0x04, lo, hi, ..] => Some(Self::Scene(u16::from_le_bytes([*lo, *hi]))),
+            [0xaa, 0x05, mode, ..] => Some(Self::Other(*mode)),
+            _ => None,
+        }
+    }
+}
+
 impl Base64HexBytes {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0 .0
@@ -1556,6 +1653,19 @@ impl Base64HexBytes {
 
     pub fn decode_for_sku(&self, sku: &str) -> GoveeBlePacket {
         MGR.decode_for_sku(sku, &self.0 .0)
+    }
+
+    /// Only meaningful for lights: other devices use `aa 05` for their own
+    /// settings.
+    pub fn light_mode_report(&self) -> Option<LightModeReport> {
+        LightModeReport::parse(&self.0 .0)
+    }
+
+    /// Whether this is a `33 05` mode command. A light that was just given a
+    /// new mode, by the Govee app for one, pushes that command back with its
+    /// contents zeroed, so it says that the mode changed but not to what.
+    pub fn is_mode_command(&self) -> bool {
+        matches!(self.0 .0.as_slice(), [0x33, 0x05, ..])
     }
 
     pub fn encode_for_sku<T: 'static>(sku: &str, value: &T) -> anyhow::Result<Self> {
@@ -1574,16 +1684,6 @@ impl Base64HexBytes {
     pub fn with_bytes(bytes: Vec<u8>) -> Self {
         Self(HexBytes(finish(bytes)))
     }
-}
-
-/// Frames that switch a strip such as the H6104 on and set one colour, for
-/// `ptReal`. It takes colour as a mode, `33 05 02 <r> <g> <b> <tint>`, where a
-/// tint of zero means a colour rather than white. A colour mode on its own may
-/// leave a strip that is off dark, so the power frame goes first.
-pub fn power_on_and_mode_color_frames(r: u8, g: u8, b: u8) -> Vec<String> {
-    let mut frames = Base64HexBytes::with_bytes(vec![0x33, 0x01, 0x01]).base64();
-    frames.extend(Base64HexBytes::with_bytes(vec![0x33, 0x05, 0x02, r, g, b, 0x00]).base64());
-    frames
 }
 
 /// Raw frame that switches an Envisual/DreamView TV backlight (e.g. H6098) into
@@ -2174,6 +2274,18 @@ a3 ff 00 01 ff ff 00 00 00 00 00 00 00 00 00 00 00 00 00 5d
     }
 
     #[test]
+    fn scene_prefix_rules_h2800_keep_type_6_parameters_verbatim() {
+        let rules = ScenePrefixRules::for_sku("H2800");
+        // Start of the "Cherry blossoms" parameters from the H2800 scene library
+        assert_eq!(
+            rules.apply(vec![0x0a, 0x04, 0x27, 0x00]),
+            vec![0x0a, 0x04, 0x27, 0x00]
+        );
+        // A scene with no parameters still gets the generic prefix
+        assert_eq!(rules.apply(vec![]), vec![0x02]);
+    }
+
+    #[test]
     fn scene_prefix_rules_h60b0_drop_the_wrapper_header() {
         let rules = ScenePrefixRules::for_sku("H60B0");
         // Start of the "Ocean" parameters from the H60B0 scene library
@@ -2229,6 +2341,47 @@ a3 ff 00 01 ff ff 00 00 00 00 00 00 00 00 00 00 00 00 00 5d
             decode_base64("H7170", "qhkENToyNjoxAAAAWHABEJx6AGg="),
             GoveeBlePacket::Generic(_)
         ));
+    }
+
+    fn frame(base64: &str) -> Base64HexBytes {
+        serde_json::from_value(serde_json::Value::String(base64.to_string())).unwrap()
+    }
+
+    #[test]
+    fn light_mode_report() {
+        // Captured from an H2800 playing "Neon City" (code 33305), then
+        // "Leisure" (33309), then showing a solid colour
+        assert_eq!(
+            frame("qgUEGYIAAAAAAAAAAAAAAAAAADA=").light_mode_report(),
+            Some(LightModeReport::Scene(33305))
+        );
+        assert_eq!(
+            frame("qgUEHYIAAAAAAAAAAAAAAAAAADQ=").light_mode_report(),
+            Some(LightModeReport::Scene(33309))
+        );
+        assert_eq!(
+            frame("qgUVAAAAAAAAAAAAAAAAAAAAALo=").light_mode_report(),
+            Some(LightModeReport::Other(0x15))
+        );
+        // Another part of the same status report
+        assert_eq!(
+            frame("qhEAHg8PAP8yAAAAAAAAAAAAAGg=").light_mode_report(),
+            None
+        );
+        // A wrong checksum, and a frame that is cut short
+        assert_eq!(
+            frame("qgUEGYIAAAAAAAAAAAAAAAAAADE=").light_mode_report(),
+            None
+        );
+        assert_eq!(frame("qgUEGYI=").light_mode_report(), None);
+    }
+
+    #[test]
+    fn mode_command_echo() {
+        // What an H2800 pushes when the Govee app picks a scene
+        assert!(frame("MwUAAAAAAAAAAAAAAAAAAAAAADY=").is_mode_command());
+        assert!(!frame("owoAAAAAAAAAAAAAAAAAAAAAAKk=").is_mode_command());
+        assert!(!frame("qgUEGYIAAAAAAAAAAAAAAAAAADA=").is_mode_command());
     }
 
     #[test]
@@ -3092,19 +3245,76 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
 
     #[test]
     fn h2800_button_indicator_and_radar_packets_match_captures() {
-        // Button Indicator write & captured IoT status
-        let led_on = Base64HexBytes::encode_for_sku("H2800", &SetButtonIndicator { on: true })
-            .unwrap()
-            .0
-             .0;
+        // Button Indicator write & captured IoT status (zero tail and scheduled tail)
+        let led_on = Base64HexBytes::encode_for_sku(
+            "H2800",
+            &SetButtonIndicator(ButtonIndicatorConfig {
+                on: true,
+                tail: [0; 16],
+            }),
+        )
+        .unwrap()
+        .0
+         .0;
         assert_eq!(
             led_on,
             vec![0x33, 0x48, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7a]
         );
         assert_eq!(
             decode_base64("H2800", "qkgBAAAAAAAAAAAAAAAAAAAAAOM="),
-            GoveeBlePacket::NotifyButtonIndicator(NotifyButtonIndicator { on: true })
+            GoveeBlePacket::NotifyButtonIndicator(NotifyButtonIndicator(ButtonIndicatorConfig {
+                on: true,
+                tail: [0; 16],
+            }))
         );
+        // Second H2800 unit reports schedule bytes (`17 3b` = 23:59 at bytes 7..=8):
+        // decoder must accept them and writes must preserve `tail` verbatim.
+        let scheduled_tail = [0, 0, 0, 0, 0x17, 0x3b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let scheduled_on =
+            Base64HexBytes::with_bytes(vec![0xaa, 0x48, 0x01, 0, 0, 0, 0, 0x17, 0x3b]);
+        assert_eq!(
+            scheduled_on.decode_for_sku("H2800"),
+            GoveeBlePacket::NotifyButtonIndicator(NotifyButtonIndicator(ButtonIndicatorConfig {
+                on: true,
+                tail: scheduled_tail,
+            }))
+        );
+        let scheduled_off =
+            Base64HexBytes::with_bytes(vec![0xaa, 0x48, 0x00, 0, 0, 0, 0, 0x17, 0x3b]);
+        assert_eq!(
+            scheduled_off.decode_for_sku("H2800"),
+            GoveeBlePacket::NotifyButtonIndicator(NotifyButtonIndicator(ButtonIndicatorConfig {
+                on: false,
+                tail: scheduled_tail,
+            }))
+        );
+        let scheduled_write = Base64HexBytes::encode_for_sku(
+            "H2800",
+            &SetButtonIndicator(ButtonIndicatorConfig {
+                on: false,
+                tail: scheduled_tail,
+            }),
+        )
+        .unwrap();
+        assert_eq!(scheduled_write.0 .0[7..9], [0x17, 0x3b]);
+        assert_eq!(
+            scheduled_write.decode_for_sku("H2800"),
+            GoveeBlePacket::SetButtonIndicator(SetButtonIndicator(ButtonIndicatorConfig {
+                on: false,
+                tail: scheduled_tail,
+            }))
+        );
+        // The all-zero change ACK the lamp sends after every indicator change
+        // is not a write that turns it off.
+        assert!(matches!(
+            Base64HexBytes::with_bytes(vec![0x33, 0x48, 0x00]).decode_for_sku("H2800"),
+            GoveeBlePacket::Generic(_)
+        ));
+        // Invalid `on` flag (neither 0 nor 1) must remain Generic.
+        assert!(matches!(
+            Base64HexBytes::with_bytes(vec![0xaa, 0x48, 0x02]).decode_for_sku("H2800"),
+            GoveeBlePacket::Generic(_)
+        ));
 
         // Captured H2800 radar config readbacks (enabled=1 and enabled=0, 30s delay, 80cm)
         let expected_on = H2800RadarConfig {
@@ -3132,9 +3342,10 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             GoveeBlePacket::NotifyH2800RadarConfig(NotifyH2800RadarConfig(expected_off))
         );
 
-        // Live hardware frame from another H2800 unit with non-zero opaque bytes
-        // (byte 6 = 0x01, byte 14 = 0x05) and days_mask = 0x00 must decode and
-        // preserve all opaque bytes unchanged across mutations.
+        // Live hardware frame from another H2800 unit with a non-zero opaque
+        // byte 6 = 0x01, next-activation weekday byte 14 = 0x05 (Friday) and
+        // days_mask = 0x00 must decode and preserve those bytes unchanged
+        // across mutations.
         let unit2_bytes = vec![
             0xaa, 0x47, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x17, 0x3b, 0x00,
             0x05, 0x02, 0x78, 0x00, 0x00, 0xbf,
@@ -3147,7 +3358,7 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
             duration_hours: 23,
             duration_minutes: 59,
             days_mask: 0x00,
-            reserved_mid: 0x05,
+            next_weekday: 0x05,
             distance_code: H2800RadarConfig::DISTANCE_80CM,
             delay_seconds: 120,
             reserved_tail: 0x00,
@@ -3218,6 +3429,13 @@ a3 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
         ];
         assert_eq!(
             settings_change_ack_readback_query(&radar_ack).map(|q| q.base64()),
+            Some(query_h2800_radar_config().base64())
+        );
+        assert_eq!(
+            settings_change_ack_readback_query(
+                Base64HexBytes::with_bytes(vec![0x33, 0x47, 0x00]).as_bytes()
+            )
+            .map(|q| q.base64()),
             Some(query_h2800_radar_config().base64())
         );
         assert_eq!(
